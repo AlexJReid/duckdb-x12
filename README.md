@@ -1,0 +1,341 @@
+# duckdb-x12
+
+Query X12 EDI straight from DuckDB. One row per segment, envelopes and all.
+
+[X12](https://x12.org/) is the EDI format that still quietly moves a lot of money. It covers retail and supply chain paperwork (purchase orders, invoices, acknowledgements, ship notices: 850, 810, 855, 856), freight and logistics (load tenders, freight bills, shipment status: 204, 210, 214), and corporate banking/payments (820, 823). It looks like this:
+
+```
+ISA*00*          *00*          *ZZ*APEX_SUPPLY    *ZZ*NORTHSTAR_RET  *260315*1425*U*00401*000004201*0*P*:~
+GS*PR*APEX_SUPPLY*NORTHSTAR_RET*20260315*1425*14*X*004010~
+ST*855*0001~
+BAK*00*AC*PO-90412*20260315~
+PO1*1*12*EA*24.50**VP*SKU-4410~
+ACK*IA*12*EA~
+CTT*1~
+SE*6*0001~
+GE*1*14~
+IEA*1*000004201~
+```
+
+As you can see, it's not going to win any prizes for beauty.
+
+## Getting started
+
+Grab `x12.duckdb_extension` for your platform (`osx_arm64`, `linux_amd64`, `linux_arm64`, or `windows_amd64`) from the [Releases](../../releases) page (requires DuckDB 2.0 or newer; or [build from source](#build)). The extension isn't signed yet, so start the DuckDB CLI with `-unsigned`, load the binary, and query a file:
+
+```sh
+duckdb -unsigned
+```
+
+```sql
+LOAD '/path/to/x12.duckdb_extension';
+
+SELECT segment_index, tag, elements
+FROM read_x12('orders.edi')
+LIMIT 5;
+```
+
+## Use it from DuckDB SQL
+
+```sql
+-- A path, a list of paths, /dev/stdin, or s3:// and https:// with httpfs loaded.
+SELECT transaction_control, elements[7] AS sku, elements[2]::INT AS qty
+FROM read_x12('orders.edi')
+WHERE tag = 'PO1';
+
+-- Globs, or X12 string sitting in a column: x12_parse returns a list of segment structs.
+SELECT f.filename, s.tag, s.elements
+FROM read_blob('inbox/*.edi') f, unnest(x12_parse(f.content)) AS u(s);
+```
+
+Every row carries its envelope (interchange, group and transaction indexes, control numbers, sender, receiver, version) next to `segment_index`, `byte_offset`, `tag` and `elements`. `elements[1]` is element 01, which is the one nice thing about 1-based lists.
+
+Envelopes are checked strictly: counts, control numbers, nesting. `tolerant = true` lets mismatched trailers through as `warnings` instead, and `empty_as_null = true` maps empty elements (`**`) to `NULL` instead of `''`. Text that isn't UTF-8 is read as Windows-1252 and flagged. Errors give a code and a position, never the data.
+
+## Example views and queries
+
+A few conventions make SQL on top of flat segments much cleaner:
+
+- **Empty elements**: pass `empty_as_null = true` to `read_x12` (or `x12_parse(content, tolerant, true)`) so empty `**` elements come back as `NULL` instead of `''`.
+- **Transaction key**: `(filename, interchange_index, group_index, transaction_index)` uniquely identifies a transaction across files, interchanges, and groups.
+- **Reconstructing loops**: assign a loop ID with a running `SUM(...) OVER (PARTITION BY <tx_key> ORDER BY segment_index)`.
+- **Qualifier/value pairs**: segments like `IT1`, `PO1`, and `LIN` carry pairs whose order varies by trading partner; use the built-in `x12_pair(elements, start_idx, qualifier)` instead of hardcoding positions.
+
+### Staging view
+
+```sql
+-- Point downstream views at read_x12(...) or a read_blob(...) glob.
+CREATE OR REPLACE VIEW x12_raw AS
+SELECT * FROM read_x12('tests/fixtures/invoice_810_legacy.edi', empty_as_null = true);
+```
+
+### 810 Invoice
+
+`TDS01` and `SAC05` are implied-2-decimal (`N2`) integers (`47740` is `477.40`).
+
+```sql
+-- One row per invoice (BIG, ITD, N1, TDS, CTT).
+CREATE OR REPLACE VIEW v_810_headers AS
+SELECT
+    filename,
+    interchange_index,
+    group_index,
+    transaction_index,
+    sender_id,
+    receiver_id,
+    transaction_control,
+    version,
+    any_value(TRY_STRPTIME(elements[1], '%Y%m%d')::DATE)     FILTER (WHERE tag = 'BIG') AS invoice_date,
+    any_value(elements[2])                                   FILTER (WHERE tag = 'BIG') AS invoice_number,
+    any_value(TRY_STRPTIME(elements[3], '%Y%m%d')::DATE)     FILTER (WHERE tag = 'BIG') AS po_date,
+    any_value(elements[4])                                   FILTER (WHERE tag = 'BIG') AS po_number,
+    any_value(elements[7])                                   FILTER (WHERE tag = 'BIG') AS transaction_code,
+    any_value(elements[12])                                  FILTER (WHERE tag = 'ITD') AS payment_terms,
+    any_value(elements[2])                                   FILTER (WHERE tag = 'N1' AND elements[1] IN ('BT', 'BS', 'BY')) AS buyer_name,
+    any_value(elements[4])                                   FILTER (WHERE tag = 'N1' AND elements[1] IN ('BT', 'BS', 'BY')) AS buyer_id,
+    any_value(elements[2])                                   FILTER (WHERE tag = 'N1' AND elements[1] IN ('SE', 'RI', 'VN')) AS seller_name,
+    any_value(TRY_CAST(elements[1] AS DECIMAL(18, 2)) / 100) FILTER (WHERE tag = 'TDS') AS invoice_total,
+    any_value(TRY_CAST(elements[1] AS BIGINT))               FILTER (WHERE tag = 'CTT') AS reported_line_count
+FROM x12_raw
+WHERE transaction_type = '810'
+  AND transaction_index IS NOT NULL
+GROUP BY ALL;
+
+-- One row per line item (IT1 + trailing PID descriptions).
+CREATE OR REPLACE VIEW v_810_lines AS
+WITH scoped AS (
+    SELECT
+        *,
+        SUM(CASE WHEN tag = 'IT1' THEN 1 ELSE 0 END) OVER (
+            PARTITION BY filename, interchange_index, group_index, transaction_index
+            ORDER BY segment_index
+        ) AS line_loop,
+        SUM(CASE WHEN tag IN ('TDS', 'CTT', 'SE') THEN 1 ELSE 0 END) OVER (
+            PARTITION BY filename, interchange_index, group_index, transaction_index
+            ORDER BY segment_index
+        ) AS in_summary
+    FROM x12_raw
+    WHERE transaction_type = '810'
+      AND transaction_index IS NOT NULL
+)
+SELECT
+    filename,
+    interchange_index,
+    group_index,
+    transaction_index,
+    transaction_control,
+    line_loop,
+    any_value(elements[1])                            FILTER (WHERE tag = 'IT1') AS line_id,
+    any_value(TRY_CAST(elements[2] AS DECIMAL(18,4))) FILTER (WHERE tag = 'IT1') AS qty_invoiced,
+    any_value(elements[3])                            FILTER (WHERE tag = 'IT1') AS uom,
+    any_value(TRY_CAST(elements[4] AS DECIMAL(18,4))) FILTER (WHERE tag = 'IT1') AS unit_price,
+    any_value(x12_pair(elements, 6, 'VN'))            FILTER (WHERE tag = 'IT1') AS vendor_sku,
+    any_value(COALESCE(
+        x12_pair(elements, 6, 'UP'),
+        x12_pair(elements, 6, 'EN'),
+        x12_pair(elements, 6, 'SK'),
+        x12_pair(elements, 6, 'BP')
+    ))                                                FILTER (WHERE tag = 'IT1') AS item_code,
+    string_agg(elements[5], ' ' ORDER BY segment_index) FILTER (WHERE tag = 'PID') AS description
+FROM scoped
+WHERE line_loop > 0
+  AND in_summary = 0
+GROUP BY filename, interchange_index, group_index, transaction_index, transaction_control, line_loop;
+
+-- Charges and allowances (SAC): 'C' = charge, 'A' = allowance.
+CREATE OR REPLACE VIEW v_810_charges AS
+SELECT
+    filename,
+    interchange_index,
+    group_index,
+    transaction_index,
+    transaction_control,
+    segment_index,
+    elements[1] AS indicator,
+    elements[2] AS service_code,
+    CASE elements[1]
+        WHEN 'A' THEN -TRY_CAST(elements[5] AS DECIMAL(18, 2)) / 100
+        ELSE           TRY_CAST(elements[5] AS DECIMAL(18, 2)) / 100
+    END AS signed_amount,
+    elements[15] AS description
+FROM x12_raw
+WHERE transaction_type = '810'
+  AND tag = 'SAC';
+
+-- Reconcile line totals + charges against TDS.
+WITH line_totals AS (
+    SELECT filename, interchange_index, group_index, transaction_index,
+           COUNT(*) AS actual_lines,
+           SUM(qty_invoiced * unit_price) AS lines_subtotal
+    FROM v_810_lines
+    GROUP BY ALL
+),
+charge_totals AS (
+    SELECT filename, interchange_index, group_index, transaction_index,
+           SUM(signed_amount) AS net_charges
+    FROM v_810_charges
+    GROUP BY ALL
+)
+SELECT
+    h.invoice_number,
+    h.po_number,
+    h.invoice_date,
+    h.invoice_total,
+    COALESCE(l.lines_subtotal, 0) AS lines_subtotal,
+    COALESCE(c.net_charges, 0)    AS net_charges,
+    ROUND(COALESCE(l.lines_subtotal, 0) + COALESCE(c.net_charges, 0) - h.invoice_total, 2) AS variance,
+    h.reported_line_count,
+    l.actual_lines
+FROM v_810_headers h
+LEFT JOIN line_totals   l USING (filename, interchange_index, group_index, transaction_index)
+LEFT JOIN charge_totals c USING (filename, interchange_index, group_index, transaction_index);
+```
+
+### Reusable patterns for other sets
+
+```sql
+-- Parties and addresses (N1/N2/N3/N4) across 810, 850, 855, 856, 832, etc.
+CREATE OR REPLACE VIEW v_x12_parties AS
+WITH n1_loops AS (
+    SELECT
+        *,
+        SUM(CASE WHEN tag = 'N1' THEN 1 ELSE 0 END) OVER (
+            PARTITION BY filename, interchange_index, group_index, transaction_index
+            ORDER BY segment_index
+        ) AS party_loop
+    FROM x12_raw
+    WHERE transaction_index IS NOT NULL
+      AND tag IN ('N1', 'N2', 'N3', 'N4')
+)
+SELECT
+    filename,
+    interchange_index,
+    group_index,
+    transaction_index,
+    transaction_type,
+    transaction_control,
+    any_value(elements[1]) FILTER (WHERE tag = 'N1') AS role_code,
+    any_value(elements[2]) FILTER (WHERE tag = 'N1') AS name,
+    any_value(elements[3]) FILTER (WHERE tag = 'N1') AS id_qualifier,
+    any_value(elements[4]) FILTER (WHERE tag = 'N1') AS party_id,
+    any_value(elements[1]) FILTER (WHERE tag = 'N3') AS address_1,
+    any_value(elements[2]) FILTER (WHERE tag = 'N3') AS address_2,
+    any_value(elements[1]) FILTER (WHERE tag = 'N4') AS city,
+    any_value(elements[2]) FILTER (WHERE tag = 'N4') AS state,
+    any_value(elements[3]) FILTER (WHERE tag = 'N4') AS postal_code,
+    any_value(elements[4]) FILTER (WHERE tag = 'N4') AS country
+FROM n1_loops
+WHERE party_loop > 0
+GROUP BY filename, interchange_index, group_index, transaction_index, transaction_type, transaction_control, party_loop;
+
+-- 855 PO acknowledgement line status (BAK + PO1/ACK loop).
+WITH po_loops AS (
+    SELECT
+        *,
+        any_value(elements[3]) FILTER (WHERE tag = 'BAK') OVER (
+            PARTITION BY filename, interchange_index, group_index, transaction_index
+        ) AS po_number,
+        SUM(CASE WHEN tag = 'PO1' THEN 1 ELSE 0 END) OVER (
+            PARTITION BY filename, interchange_index, group_index, transaction_index
+            ORDER BY segment_index
+        ) AS line_loop
+    FROM x12_raw
+    WHERE transaction_type = '855'
+      AND tag IN ('BAK', 'PO1', 'ACK')
+)
+SELECT
+    po_number,
+    any_value(elements[1]) FILTER (WHERE tag = 'PO1') AS line_id,
+    any_value(TRY_CAST(elements[2] AS DECIMAL(18,4))) FILTER (WHERE tag = 'PO1') AS qty_ordered,
+    any_value(elements[1]) FILTER (WHERE tag = 'ACK') AS ack_status, -- IA=accepted, IB=backorder, IR=rejected
+    any_value(TRY_CAST(elements[2] AS DECIMAL(18,4))) FILTER (WHERE tag = 'ACK') AS qty_acked,
+    any_value(TRY_STRPTIME(elements[5], '%Y%m%d')::DATE) FILTER (WHERE tag = 'ACK') AS est_ship_date
+FROM po_loops
+WHERE line_loop > 0
+GROUP BY filename, interchange_index, group_index, transaction_index, po_number, line_loop;
+
+-- 856 ASN hierarchy (HL01 node ID, HL02 parent ID, HL03 level: S/O/P/I).
+CREATE OR REPLACE VIEW v_856_hierarchy AS
+WITH hl_loops AS (
+    SELECT
+        *,
+        SUM(CASE WHEN tag = 'HL' THEN 1 ELSE 0 END) OVER (
+            PARTITION BY filename, interchange_index, group_index, transaction_index
+            ORDER BY segment_index
+        ) AS hl_loop
+    FROM x12_raw
+    WHERE transaction_type = '856'
+      AND transaction_index IS NOT NULL
+)
+SELECT
+    filename, interchange_index, group_index, transaction_index,
+    any_value(elements[1]) FILTER (WHERE tag = 'HL')  AS hl_id,
+    any_value(elements[2]) FILTER (WHERE tag = 'HL')  AS parent_hl_id,
+    any_value(elements[3]) FILTER (WHERE tag = 'HL')  AS level_code,
+    any_value(elements[1]) FILTER (WHERE tag = 'PRF') AS po_number,
+    any_value(elements[2]) FILTER (WHERE tag = 'MAN' AND elements[1] = 'GM') AS sscc_18,
+    any_value(x12_pair(elements, 2, 'UP')) FILTER (WHERE tag = 'LIN') AS upc,
+    any_value(TRY_CAST(elements[2] AS DECIMAL(18,4))) FILTER (WHERE tag = 'SN1') AS qty_shipped
+FROM hl_loops
+WHERE hl_loop > 0
+GROUP BY filename, interchange_index, group_index, transaction_index, hl_loop;
+
+-- Split composite elements with the file's own component_separator.
+SELECT string_split(elements[1], component_separator) AS sub_elements
+FROM x12_raw
+WHERE tag = 'SV1';
+
+-- Audit envelope/encoding warnings in tolerant mode.
+SELECT filename, sender_id, transaction_type, segment_index, tag, warnings
+FROM read_x12('inbox/file.edi', tolerant = true)
+WHERE len(warnings) > 0;
+```
+
+## Build
+
+CMake, Ninja, a C++23 compiler and DuckDB 2.0 or newer. It targets C API v1.5.6, so DuckDB 1.5.x won't load it.
+
+```sh
+scripts/download_duckdb.sh 2.0.1
+cmake --preset release && cmake --build --preset release && ctest --preset release
+```
+
+On macOS it picks up Homebrew LLVM if it's there. `--preset asan` builds with ASan and UBSan. It's unsigned, so load it with `duckdb -unsigned`.
+
+## Benchmarks
+
+Apple M2 (8 cores, 16 GB), Clang 22.1.5 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
+
+| query | seconds | MB/s | M segments/s |
+|---|---:|---:|---:|
+| `count(*)`, one file | 0.97 | 263 | 11.6 |
+| tag + elements, one file | 1.49 | 171 | 7.5 |
+| wide, one file | 2.71 | 94 | 4.1 |
+| PO1 line items, one file | 1.66 | 155 | 6.8 |
+| `count(*)`, 4 files in parallel | 1.01 | 1018 | 44.7 |
+| `x12_parse` over `read_blob`, one file | 5.29 | 48 | 2.1 |
+
+`x12_parse` is slower because building nested structs through the C API is chatty. Treat all of it as directional, not a promise.
+
+### Run it on your machine
+
+```sh
+# Defaults: 256 MB per file, 4 files (matches the table above)
+scripts/bench.sh
+
+# Smaller/faster run: 64 MB per file, 2 files
+scripts/bench.sh 64 2
+```
+
+`scripts/bench.sh` downloads `libduckdb` if needed, builds the `release` preset (it refuses to benchmark non-Release builds), prints your CPU, core count, and compiler, and generates synthetic 855 files on the fly to time the same queries.
+
+## References
+
+- [x12.org](https://x12.org/): ASC X12 standards body, transaction set directories, and implementation guides.
+- [CMS Electronic Billing & EDI](https://www.cms.gov/medicare/coding-billing/electronic-billing): US healthcare EDI guidance (837, 835, 270/271, 276/277).
+- [WEDI](https://www.wedi.org/): Workgroup for Electronic Data Interchange (healthcare EDI standards and implementation workgroups).
+- [ASC X12 on Wikipedia](https://en.wikipedia.org/wiki/ASC_X12): quick overview of transaction sets and envelope structure.
+
+## Licence
+
+MIT. Copyright (c) 2026 Alex Reid.
