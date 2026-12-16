@@ -1,9 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
 
-# On macOS, build with Homebrew LLVM unless told otherwise: Apple clang's ASan runtime deadlocks
-# at start-up on macOS 26. Must precede project().
+# Apple Clang's ASan runtime deadlocks at startup on macOS 26.
+# Select Homebrew LLVM for sanitizer builds before project().
 set(DUCKDB_X12_HOMEBREW_LLVM /opt/homebrew/opt/llvm)
-if(APPLE AND NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX}
+if(APPLE AND DUCKDB_X12_USE_HOMEBREW_LLVM
+   AND NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX}
    AND EXISTS ${DUCKDB_X12_HOMEBREW_LLVM}/bin/clang++)
     set(CMAKE_CXX_COMPILER ${DUCKDB_X12_HOMEBREW_LLVM}/bin/clang++)
 endif()

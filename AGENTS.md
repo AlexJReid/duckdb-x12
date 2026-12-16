@@ -27,6 +27,6 @@ cmake --preset release && cmake --build --preset release && ctest --preset relea
 cmake --preset asan && cmake --build --preset asan && ctest --preset asan
 ```
 
-On macOS, CMake uses Homebrew LLVM (`/opt/homebrew/opt/llvm`) when no compiler is given: Apple clang's ASan runtime deadlocks at start-up on macOS 26. Put a timeout on any sanitizer run. Benchmarks must use the `release` preset; `scripts/bench.sh` refuses anything else.
+On macOS, the `release` preset uses the default system compiler (Apple Clang). The `asan` preset prefers Homebrew LLVM (`/opt/homebrew/opt/llvm`) when no compiler is given because Apple Clang's ASan runtime deadlocks at startup on macOS 26. Put a timeout on any sanitizer run. Benchmarks must use the `release` preset. `scripts/bench.sh` refuses anything else.
 
 Warnings are errors (`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow`, `/W4 /WX` on MSVC). CI (`.github/workflows/ci.yml`) builds Linux x64/arm64, macOS arm64, Windows x64 and a Linux ASan job.

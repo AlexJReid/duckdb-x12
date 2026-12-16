@@ -343,20 +343,20 @@ scripts/download_duckdb.sh 2.0.1
 cmake --preset release && cmake --build --preset release && ctest --preset release
 ```
 
-On macOS it picks up Homebrew LLVM if it's there. `--preset asan` builds with ASan and UBSan. It's unsigned, so load it with `duckdb -unsigned`.
+On macOS, the release build defaults to Apple Clang. The `asan` preset builds with ASan and UBSan and prefers Homebrew LLVM when available. If your release build is already configured with another compiler, run `cmake --fresh --preset release` to pick up the default. The extension is unsigned, so load it with `duckdb -unsigned`.
 
 ## Benchmarks
 
-Apple M2 (8 cores, 16 GB), Clang 22.1.5 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
+Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
 
 | query | seconds | MB/s | M segments/s |
 |---|---:|---:|---:|
-| `count(*)`, one file | 0.97 | 263 | 11.6 |
-| tag + elements, one file | 1.49 | 171 | 7.5 |
-| wide, one file | 2.71 | 94 | 4.1 |
-| PO1 line items, one file | 1.66 | 155 | 6.8 |
-| `count(*)`, 4 files in parallel | 1.01 | 1018 | 44.7 |
-| `x12_parse` over `read_blob`, one file | 5.29 | 48 | 2.1 |
+| `count(*)`, one file | 0.989 | 259 | 11.8 |
+| tag + elements, one file | 1.541 | 166 | 7.6 |
+| wide, one file | 2.817 | 91 | 4.1 |
+| PO1 line items, one file | 1.677 | 153 | 7.0 |
+| `count(*)`, 4 files in parallel | 1.045 | 980 | 44.7 |
+| `x12_parse` over `read_blob`, one file | 5.646 | 45 | 2.1 |
 
 Apple M4 (10 cores), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
 
