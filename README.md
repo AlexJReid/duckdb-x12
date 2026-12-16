@@ -27,11 +27,14 @@ As you can see, it's not going to win any prizes for beauty. It is much more pal
 
 - **Query EDI in place.** Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner.
 - **Reconcile transactions.** Group segments into invoice headers, line items, and charges, then compare the calculated total with the total reported in `TDS`.
-- **Build Parquet datasets.** Map elements to named, typed columns, perhaps with views for ease of use... and export the result with DuckDB's `COPY`. For example, after creating the [810 invoice views](#810-invoice) below, export one row per invoice line item:
+- **Build Parquet or JSON datasets.** DuckDB is a Swiss Army knife—it can even create JSON. Map elements to named, typed columns, perhaps with views for ease of use... and export the result with DuckDB's `COPY`. For example, after creating the [810 invoice views](#810-invoice) below, export one row per invoice line item to Parquet, or dump an X12 file straight to `.ndjson`:
 
   ```sql
   COPY (SELECT * FROM v_810_lines)
   TO 'invoice_lines.parquet' (FORMAT PARQUET);
+
+  COPY (SELECT * FROM read_x12('samples/orders.edi'))
+  TO 'orders.ndjson' (FORMAT JSON);
   ```
 
 More examples [below](#example-views-and-queries).
@@ -332,6 +335,10 @@ WHERE tag = 'SV1';
 SELECT filename, sender_id, transaction_type, segment_index, tag, warnings
 FROM read_x12('samples/file.edi', tolerant = true)
 WHERE len(warnings) > 0;
+
+-- Export an X12 file as newline-delimited JSON (.ndjson).
+COPY (SELECT * FROM read_x12('samples/orders.edi'))
+TO 'orders.ndjson' (FORMAT JSON);
 ```
 
 ## Build
