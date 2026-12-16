@@ -2,6 +2,8 @@
 
 Query X12 EDI straight from DuckDB. One row per segment, envelopes and all.
 
+![DuckDB CLI showing the first five X12 segments and a purchase order query returning SKUs and quantities](duckterminal.png)
+
 [X12](https://x12.org/) is the EDI format that still quietly moves a lot of money. It covers retail and supply chain paperwork (purchase orders, invoices, acknowledgements, ship notices: 850, 810, 855, 856), freight and logistics (load tenders, freight bills, shipment status: 204, 210, 214), and corporate banking/payments (820, 823). It looks like this:
 
 ```
