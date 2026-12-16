@@ -31,7 +31,7 @@ duckdb -unsigned
 LOAD '/path/to/x12.duckdb_extension';
 
 SELECT segment_index, tag, elements
-FROM read_x12('orders.edi')
+FROM read_x12('samples/orders.edi')
 LIMIT 5;
 ```
 
@@ -40,12 +40,12 @@ LIMIT 5;
 ```sql
 -- A path, a list of paths, /dev/stdin, or s3:// and https:// with httpfs loaded.
 SELECT transaction_control, elements[7] AS sku, elements[2]::INT AS qty
-FROM read_x12('orders.edi')
+FROM read_x12('samples/orders.edi')
 WHERE tag = 'PO1';
 
 -- Globs, or X12 string sitting in a column: x12_parse returns a list of segment structs.
 SELECT f.filename, s.tag, s.elements
-FROM read_blob('inbox/*.edi') f, unnest(x12_parse(f.content)) AS u(s);
+FROM read_blob('samples/*.edi') f, unnest(x12_parse(f.content)) AS u(s);
 ```
 
 Every row carries its envelope (interchange, group and transaction indexes, control numbers, sender, receiver, version) next to `segment_index`, `byte_offset`, `tag` and `elements`. `elements[1]` is element 01, which is the one nice thing about 1-based lists.
@@ -287,7 +287,7 @@ WHERE tag = 'SV1';
 
 -- Audit envelope/encoding warnings in tolerant mode.
 SELECT filename, sender_id, transaction_type, segment_index, tag, warnings
-FROM read_x12('inbox/file.edi', tolerant = true)
+FROM read_x12('samples/file.edi', tolerant = true)
 WHERE len(warnings) > 0;
 ```
 
