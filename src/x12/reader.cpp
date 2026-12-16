@@ -1,0 +1,765 @@
+#include "reader.hpp"
+
+#include "text.hpp"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstring>
+#include <optional>
+#include <utility>
+
+namespace x12 {
+namespace {
+
+constexpr std::size_t kReadBufferBytes = 64u * 1024u;
+constexpr std::size_t kIsaRecordLength = 106;
+constexpr std::size_t kMaxControlLength = 63;
+constexpr std::size_t kMaxCountDigits = 31;
+
+// Standard X12 fixed widths for ISA01..ISA16.
+constexpr std::array<std::size_t, 16> kIsaFieldWidths = {
+    2, 10, 2, 10, 2, 15, 2, 15, 6, 4, 1, 5, 9, 1, 1, 1,
+};
+
+constexpr bool is_eol(char c) noexcept { return c == '\r' || c == '\n'; }
+constexpr bool is_ascii_digit(char c) noexcept { return c >= '0' && c <= '9'; }
+constexpr bool is_whitespace(char c) noexcept
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+std::optional<std::size_t> parse_unsigned(std::string_view text) noexcept
+{
+    if (text.empty() || text.size() > kMaxCountDigits) {
+        return std::nullopt;
+    }
+    std::size_t value = 0;
+    const char *begin = text.data();
+    const char *end = begin + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec != std::errc{} || ptr != end) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<unsigned> parse_digits(std::string_view text) noexcept
+{
+    if (text.empty() || !std::ranges::all_of(text, is_ascii_digit)) {
+        return std::nullopt;
+    }
+    unsigned value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size()) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+// GS04 is CCYYMMDD (004010+) or legacy YYMMDD (interpreted in 20xx).
+bool is_valid_gs_date(std::string_view text) noexcept
+{
+    if (text.size() != 8 && text.size() != 6) {
+        return false;
+    }
+    const bool six_digit = text.size() == 6;
+    const auto year_raw = parse_digits(text.substr(0, six_digit ? 2 : 4));
+    const auto month_raw = parse_digits(text.substr(six_digit ? 2 : 4, 2));
+    const auto day_raw = parse_digits(text.substr(six_digit ? 4 : 6, 2));
+    if (!year_raw || !month_raw || !day_raw) {
+        return false;
+    }
+    const int year = static_cast<int>(six_digit ? 2000u + *year_raw : *year_raw);
+    const std::chrono::year_month_day ymd{
+        std::chrono::year{year},
+        std::chrono::month{*month_raw},
+        std::chrono::day{*day_raw},
+    };
+    return ymd.ok();
+}
+
+std::string_view rtrim_spaces(std::string_view text) noexcept
+{
+    while (!text.empty() && text.back() == ' ') {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+bool is_valid_isa_version(std::string_view version) noexcept
+{
+    return version.size() == 5 && std::ranges::all_of(version, is_ascii_digit);
+}
+
+bool delimiters_valid(const Delimiters &d) noexcept
+{
+    const auto forbidden = [](char c) { return c == '\0' || is_eol(c); };
+    if (forbidden(d.element) || forbidden(d.component)) {
+        return false;
+    }
+    // Pre-00402 interchanges may use CR/LF as segment terminator.
+    const bool allow_eol_term = !d.repetition_enabled;
+    if (d.segment == '\0' || (!allow_eol_term && is_eol(d.segment))) {
+        return false;
+    }
+    if (d.element == d.component || d.element == d.segment || d.component == d.segment) {
+        return false;
+    }
+    if (d.repetition_enabled) {
+        if (forbidden(d.repetition) || d.repetition == d.element || d.repetition == d.component ||
+            d.repetition == d.segment) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string format_issue(const Issue &issue)
+{
+    std::string out(issue.code);
+    out += " at segment ";
+    out += std::to_string(issue.segment_index);
+    if (issue.element != 0 && issue.segment != "UNK") {
+        out += " (";
+        out += issue.segment;
+        if (issue.element < 10) {
+            out += '0';
+        }
+        out += std::to_string(issue.element);
+        out += ')';
+    }
+    out += ", byte ";
+    out += std::to_string(issue.byte_offset);
+    return out;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------
+// MemorySource & Error
+
+std::size_t MemorySource::read(std::span<char> out)
+{
+    const std::size_t count = std::min(out.size(), remaining_.size());
+    if (count == 0) {
+        return 0;
+    }
+    std::memcpy(out.data(), remaining_.data(), count);
+    remaining_.remove_prefix(count);
+    return count;
+}
+
+Error::Error(const Issue &issue) : std::runtime_error(format_issue(issue)), issue_(issue) {}
+
+// ---------------------------------------------------------------------------------------------
+// Reader::StreamCursor
+
+Reader::StreamCursor::StreamCursor(ByteSource &source)
+    : source_(source), buf_(kReadBufferBytes)
+{
+}
+
+std::string_view Reader::StreamCursor::available() const noexcept
+{
+    return {buf_.data() + head_, tail_ - head_};
+}
+
+void Reader::StreamCursor::advance(std::size_t count) noexcept
+{
+    head_ += count;
+    offset_ += count;
+    if (head_ == tail_) {
+        head_ = 0;
+        tail_ = 0;
+    }
+}
+
+bool Reader::StreamCursor::ensure(std::size_t count)
+{
+    if (tail_ - head_ >= count) {
+        return true;
+    }
+    if (head_ > 0) {
+        const std::size_t remaining = tail_ - head_;
+        if (remaining > 0) {
+            std::memmove(buf_.data(), buf_.data() + head_, remaining);
+        }
+        head_ = 0;
+        tail_ = remaining;
+    }
+    if (buf_.size() < count) {
+        buf_.resize(std::max(count, buf_.size() * 2));
+    }
+    while (tail_ < count) {
+        const std::size_t got = source_.read(std::span<char>(buf_.data() + tail_, buf_.size() - tail_));
+        if (got == 0) {
+            return false;
+        }
+        tail_ += got;
+    }
+    return true;
+}
+
+bool Reader::StreamCursor::skip_while(bool (*pred)(char) noexcept)
+{
+    while (true) {
+        if (head_ == tail_ && !ensure(1)) {
+            return false;
+        }
+        const std::string_view chunk = available();
+        std::size_t i = 0;
+        while (i < chunk.size() && pred(chunk[i])) {
+            i++;
+        }
+        if (i > 0) {
+            advance(i);
+        }
+        if (head_ < tail_) {
+            return true;
+        }
+    }
+}
+
+void Reader::StreamCursor::consume_utf8_bom()
+{
+    if (offset_ != 0) {
+        return;
+    }
+    if (!ensure(3)) {
+        return;
+    }
+    const std::string_view prefix = available();
+    if (static_cast<unsigned char>(prefix[0]) == 0xef &&
+        static_cast<unsigned char>(prefix[1]) == 0xbb &&
+        static_cast<unsigned char>(prefix[2]) == 0xbf) {
+        advance(3);
+    }
+}
+
+bool Reader::StreamCursor::read_exact(std::string &out, std::size_t count)
+{
+    out.clear();
+    out.reserve(count);
+    while (out.size() < count) {
+        if (head_ == tail_ && !ensure(1)) {
+            return false;
+        }
+        const std::string_view chunk = available();
+        const std::size_t take = std::min(chunk.size(), count - out.size());
+        out.append(chunk.data(), take);
+        advance(take);
+    }
+    return true;
+}
+
+Reader::ReadStatus Reader::StreamCursor::read_until(std::string &out, char delimiter,
+                                                    std::size_t max_bytes, bool &exceeded)
+{
+    out.clear();
+    exceeded = false;
+
+    while (true) {
+        if (head_ == tail_ && !ensure(1)) {
+            return out.empty() ? ReadStatus::eof : ReadStatus::unterminated;
+        }
+        const std::string_view chunk = available();
+        const auto *hit = static_cast<const char *>(std::memchr(chunk.data(), delimiter, chunk.size()));
+        const std::size_t run = hit != nullptr ? static_cast<std::size_t>(hit - chunk.data())
+                                               : chunk.size();
+        if (run > max_bytes - std::min(out.size(), max_bytes)) {
+            exceeded = true;
+            return ReadStatus::unterminated;
+        }
+        if (run > 0) {
+            out.append(chunk.data(), run);
+            advance(run);
+        }
+        if (hit != nullptr) {
+            advance(1); // Consume the segment terminator.
+            return ReadStatus::complete;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reader lifecycle
+
+Reader::Reader(ByteSource &source, Options options) : cursor_(source), options_(options)
+{
+    if (options_.max_transaction_bytes == 0) {
+        throw std::invalid_argument("max_transaction_bytes must be positive");
+    }
+}
+
+void Reader::clear_closed_envelope() noexcept
+{
+    if (!has_pending_close_) {
+        return;
+    }
+    has_pending_close_ = false;
+    switch (pending_close_) {
+    case Scope::root:
+        break;
+    case Scope::interchange:
+        envelope_ = Envelope{};
+        break;
+    case Scope::group:
+        envelope_.group_index = 0;
+        envelope_.gs01.clear();
+        envelope_.gs02.clear();
+        envelope_.gs03.clear();
+        envelope_.gs06.clear();
+        envelope_.gs08.clear();
+        break;
+    case Scope::transaction:
+        envelope_.transaction_index = 0;
+        envelope_.st01.clear();
+        envelope_.st02.clear();
+        break;
+    }
+}
+
+const Segment *Reader::next()
+{
+    current_.warnings.clear();
+    clear_closed_envelope();
+
+    while (true) {
+        if (scope_ == Scope::root) {
+            if (!open_interchange()) {
+                return nullptr;
+            }
+        } else {
+            if (!read_next_segment()) {
+                continue;
+            }
+            validate_and_route();
+        }
+        next_segment_index_++;
+        return &current_;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interchange header (ISA)
+
+bool Reader::open_interchange()
+{
+    if (!bom_checked_) {
+        bom_checked_ = true;
+        cursor_.consume_utf8_bom();
+    }
+    if (!cursor_.skip_while(is_whitespace)) {
+        return false;
+    }
+    current_offset_ = cursor_.offset();
+    if (!cursor_.read_exact(raw_segment_, kIsaRecordLength)) {
+        raise("X12.ENVELOPE.ISA_FIXED_WIDTH", "ISA");
+    }
+
+    const std::string_view isa = raw_segment_;
+    if (!isa.starts_with("ISA")) {
+        raise("X12.ENVELOPE.ISA_TAG", "ISA");
+    }
+    if (isa.find('\0') != std::string_view::npos) {
+        raise("X12.ENVELOPE.NUL_BYTE", "ISA");
+    }
+
+    // Verify fixed widths for ISA01..ISA16 using the element separator at byte 3.
+    const char elem_sep = isa[3];
+    std::size_t pos = 3;
+    for (const std::size_t width : kIsaFieldWidths) {
+        if (isa[pos] != elem_sep) {
+            raise("X12.ENVELOPE.ISA_FIXED_WIDTH", "ISA");
+        }
+        const std::string_view field_slice = isa.substr(pos + 1, width);
+        if (field_slice.find(elem_sep) != std::string_view::npos) {
+            raise("X12.ENVELOPE.ISA_FIXED_WIDTH", "ISA");
+        }
+        pos += 1 + width;
+    }
+
+    const std::string_view version = isa.substr(84, 5);
+    if (!is_valid_isa_version(version)) {
+        raise("X12.ENVELOPE.ISA_VERSION", "ISA", 12);
+    }
+
+    const bool has_repetition = version >= "00402";
+    const Delimiters parsed_delims{
+        .element = elem_sep,
+        .component = isa[104],
+        .repetition = has_repetition ? isa[82] : '\0',
+        .segment = isa[105],
+        .repetition_enabled = has_repetition,
+    };
+    if (!delimiters_valid(parsed_delims)) {
+        raise("X12.ENVELOPE.DELIMITER_INVALID", "ISA");
+    }
+    delimiters_ = parsed_delims;
+
+    const std::string_view isa_body = isa.substr(0, kIsaRecordLength - 1);
+    split_and_decode(isa_body);
+
+    const std::string_view isa13 = elem(13);
+    if (isa13.empty()) {
+        raise("X12.ENVELOPE.ISA_CONTROL_REQUIRED", "ISA", 13);
+    }
+
+    envelope_ = Envelope{};
+    envelope_.interchange_index = ++total_interchanges_;
+    envelope_.isa06 = rtrim_spaces(elem(6));
+    envelope_.isa08 = rtrim_spaces(elem(8));
+    envelope_.isa13 = isa13;
+
+    scope_ = Scope::interchange;
+    interchange_groups_ = 0;
+    group_transactions_ = 0;
+    transaction_segments_ = 0;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Segment reading, splitting, and UTF-8 normalization
+
+bool Reader::read_next_segment()
+{
+    const char term = delimiters_.segment;
+    const bool eol_term = is_eol(term);
+
+    // Advance past inter-segment whitespace before recording byte_offset.
+    while (true) {
+        if (!cursor_.ensure(1)) {
+            current_offset_ = cursor_.offset();
+            raise("X12.ENVELOPE.IEA_MISSING", "IEA");
+        }
+        const char ch = cursor_.available().front();
+        if (ch != term && (is_eol(ch) || (eol_term && (ch == ' ' || ch == '\t')))) {
+            cursor_.advance(1);
+            continue;
+        }
+        break;
+    }
+
+    current_offset_ = cursor_.offset();
+    bool limit_hit = false;
+    const ReadStatus status =
+        cursor_.read_until(raw_segment_, term, options_.max_transaction_bytes, limit_hit);
+    if (limit_hit) {
+        raise("X12.LIMIT.TRANSACTION_TOO_LARGE", "UNK");
+    }
+    if (status == ReadStatus::eof) {
+        current_offset_ = cursor_.offset();
+        raise("X12.ENVELOPE.IEA_MISSING", "IEA");
+    }
+
+    if (raw_segment_.empty() || raw_segment_.front() == delimiters_.element) {
+        raise("X12.ENVELOPE.EMPTY_SEGMENT", "UNK");
+    }
+    if (status == ReadStatus::complete && std::ranges::all_of(raw_segment_, is_whitespace)) {
+        return false;
+    }
+    if (raw_segment_.find('\0') != std::string::npos) {
+        raise("X12.ENVELOPE.NUL_BYTE", "UNK");
+    }
+
+    split_and_decode(raw_segment_);
+
+    if (status == ReadStatus::unterminated) {
+        // Tolerant mode allows EOF to terminate a final, well-formed IEA with 2 numeric fields.
+        const bool ok_eof_iea = options_.tolerant && scope_ == Scope::interchange &&
+                                current_.tag == "IEA" && current_.elements.size() == 2 &&
+                                check_count(interchange_groups_) != TrailerStatus::invalid &&
+                                !elem(2).empty() && elem(2).size() <= 9 &&
+                                std::ranges::all_of(elem(2), is_ascii_digit);
+        if (!ok_eof_iea) {
+            raise("X12.ENVELOPE.SEGMENT_TERMINATOR", "UNK");
+        }
+        add_warning("X12.ENVELOPE.SEGMENT_TERMINATOR");
+    }
+
+    if (current_.tag == "BIN") {
+        raise("X12.SYNTAX.BINARY_UNSUPPORTED", "BIN");
+    }
+    if (current_.tag == "ISA") {
+        raise("X12.ENVELOPE.ISA_NESTED", "ISA");
+    }
+    return true;
+}
+
+void Reader::split_and_decode(std::string_view raw)
+{
+    while (!raw.empty() && is_eol(raw.back())) {
+        raw.remove_suffix(1);
+    }
+
+    current_.segment_index = next_segment_index_;
+    current_.byte_offset = current_offset_;
+    current_.elements.clear();
+
+    const char sep = delimiters_.element;
+    const std::size_t first_sep = raw.find(sep);
+    if (first_sep == std::string_view::npos) {
+        current_.tag = raw;
+    } else {
+        current_.tag = raw.substr(0, first_sep);
+        std::size_t pos = first_sep + 1;
+        while (true) {
+            const std::size_t next_sep = raw.find(sep, pos);
+            if (next_sep == std::string_view::npos) {
+                current_.elements.push_back(raw.substr(pos));
+                break;
+            }
+            current_.elements.push_back(raw.substr(pos, next_sep - pos));
+            pos = next_sep + 1;
+        }
+    }
+
+    // Fast path: pure ASCII segments need no UTF-8 validation or transcoding.
+    const bool has_high_byte = std::ranges::any_of(
+        raw, [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
+    if (!has_high_byte) {
+        return;
+    }
+
+    utf8_scratch_.clear();
+    utf8_scratch_.reserve(raw.size() * 3);
+    bool decoded_cp1252 = false;
+
+    auto normalize = [&](std::string_view field) -> std::pair<std::size_t, std::size_t> {
+        const std::size_t begin = utf8_scratch_.size();
+        if (is_utf8(field)) {
+            utf8_scratch_.append(field);
+        } else {
+            append_windows_1252(utf8_scratch_, field);
+            decoded_cp1252 = true;
+        }
+        return {begin, utf8_scratch_.size() - begin};
+    };
+
+    const auto tag_span = normalize(current_.tag);
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    spans.reserve(current_.elements.size());
+    for (const std::string_view field : current_.elements) {
+        spans.push_back(normalize(field));
+    }
+
+    const std::string_view backing(utf8_scratch_);
+    current_.tag = backing.substr(tag_span.first, tag_span.second);
+    for (std::size_t i = 0; i < spans.size(); i++) {
+        current_.elements[i] = backing.substr(spans[i].first, spans[i].second);
+    }
+    if (decoded_cp1252) {
+        add_warning("X12.TEXT.WINDOWS_1252");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Envelope state machine
+
+void Reader::validate_and_route()
+{
+    if (scope_ == Scope::transaction) {
+        handle_transaction_segment();
+        return;
+    }
+    if (current_.tag == "GS") {
+        handle_gs();
+    } else if (current_.tag == "ST") {
+        handle_st();
+    } else if (current_.tag == "TA1") {
+        handle_ta1();
+    } else if (current_.tag == "GE") {
+        handle_ge();
+    } else if (current_.tag == "IEA") {
+        handle_iea();
+    } else {
+        raise("X12.ENVELOPE.SEGMENT_OUTSIDE_GROUP", "UNK");
+    }
+}
+
+void Reader::handle_gs()
+{
+    if (scope_ == Scope::group) {
+        raise("X12.ENVELOPE.GS_NESTED", "GS");
+    }
+    if (!is_valid_gs_date(elem(4))) {
+        raise("X12.ENVELOPE.GS_DATE", "GS", 4);
+    }
+    const std::string_view gs06 = elem(6);
+    if (gs06.empty() || gs06.size() > kMaxControlLength) {
+        raise("X12.ENVELOPE.GS_CONTROL_REQUIRED", "GS", 6);
+    }
+
+    envelope_.group_index = ++total_groups_;
+    envelope_.gs01 = elem(1);
+    envelope_.gs02 = elem(2);
+    envelope_.gs03 = elem(3);
+    envelope_.gs06 = gs06;
+    envelope_.gs08 = elem(8);
+
+    scope_ = Scope::group;
+    interchange_groups_++;
+    group_transactions_ = 0;
+}
+
+void Reader::handle_st()
+{
+    if (scope_ != Scope::group) {
+        raise("X12.ENVELOPE.ST_OUTSIDE_GS", "ST");
+    }
+    if (current_.elements.size() < 2 || elem(1).size() > 31 || elem(2).size() > kMaxControlLength) {
+        raise("X12.ENVELOPE.ST_HEADER", "ST");
+    }
+    const std::string_view st02 = elem(2);
+    if (st02.empty()) {
+        raise("X12.ENVELOPE.ST_CONTROL_REQUIRED", "ST", 2);
+    }
+
+    envelope_.transaction_index = total_transactions_ + 1;
+    envelope_.st01 = elem(1);
+    envelope_.st02 = st02;
+
+    transaction_bytes_ = 0;
+    charge_transaction_bytes(raw_segment_.size() + 1);
+    scope_ = Scope::transaction;
+    transaction_segments_ = 1;
+}
+
+void Reader::handle_transaction_segment()
+{
+    if (current_.tag == "ST" || current_.tag == "GS" || current_.tag == "GE" ||
+        current_.tag == "IEA") {
+        raise("X12.ENVELOPE.TRANSACTION_NESTING", current_.tag);
+    }
+    charge_transaction_bytes(raw_segment_.size() + 1);
+    transaction_segments_++;
+    if (current_.tag != "SE") {
+        return;
+    }
+
+    enforce_trailer(check_count(transaction_segments_), "X12.ENVELOPE.SE_COUNT", "SE", 1);
+    enforce_trailer(check_control(envelope_.st02), "X12.ENVELOPE.SE_CONTROL", "SE", 2);
+
+    total_transactions_++;
+    group_transactions_++;
+    scope_ = Scope::group;
+    transaction_segments_ = 0;
+    transaction_bytes_ = 0;
+    pending_close_ = Scope::transaction;
+    has_pending_close_ = true;
+}
+
+void Reader::handle_ta1()
+{
+    if (scope_ == Scope::group) {
+        raise("X12.ENVELOPE.TA1_INSIDE_GS", "TA1");
+    }
+    envelope_.transaction_index = total_transactions_ + 1;
+    envelope_.st01 = "TA1";
+    envelope_.st02.clear();
+
+    transaction_bytes_ = 0;
+    charge_transaction_bytes(raw_segment_.size() + 1);
+    total_transactions_++;
+    transaction_bytes_ = 0;
+    pending_close_ = Scope::transaction;
+    has_pending_close_ = true;
+}
+
+void Reader::handle_ge()
+{
+    if (scope_ != Scope::group) {
+        raise("X12.ENVELOPE.GE_WITHOUT_GS", "GE");
+    }
+    enforce_trailer(check_count(group_transactions_), "X12.ENVELOPE.GE_COUNT", "GE", 1);
+    enforce_trailer(check_control(envelope_.gs06), "X12.ENVELOPE.GE_CONTROL", "GE", 2);
+
+    scope_ = Scope::interchange;
+    pending_close_ = Scope::group;
+    has_pending_close_ = true;
+}
+
+void Reader::handle_iea()
+{
+    if (scope_ == Scope::group) {
+        raise("X12.ENVELOPE.GE_MISSING", "GE");
+    }
+    enforce_trailer(check_count(interchange_groups_), "X12.ENVELOPE.IEA_COUNT", "IEA", 1);
+    enforce_trailer(check_control(envelope_.isa13), "X12.ENVELOPE.IEA_CONTROL", "IEA", 2);
+
+    scope_ = Scope::root;
+    pending_close_ = Scope::interchange;
+    has_pending_close_ = true;
+}
+
+void Reader::charge_transaction_bytes(std::size_t segment_bytes)
+{
+    const std::size_t limit = options_.max_transaction_bytes;
+    if (segment_bytes > limit || transaction_bytes_ > limit - segment_bytes) {
+        raise("X12.LIMIT.TRANSACTION_TOO_LARGE", "UNK");
+    }
+    transaction_bytes_ += segment_bytes;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Trailer & element helpers
+
+std::string_view Reader::elem(std::size_t one_based) const noexcept
+{
+    if (one_based == 0 || one_based > current_.elements.size()) {
+        return {};
+    }
+    return current_.elements[one_based - 1];
+}
+
+Reader::TrailerStatus Reader::check_count(std::size_t expected) const
+{
+    const auto parsed = parse_unsigned(elem(1));
+    if (!parsed) {
+        return TrailerStatus::invalid;
+    }
+    return *parsed == expected ? TrailerStatus::ok : TrailerStatus::mismatch;
+}
+
+Reader::TrailerStatus Reader::check_control(std::string_view expected) const
+{
+    const std::string_view actual = elem(2);
+    if (actual.empty() || actual.size() > kMaxControlLength) {
+        return TrailerStatus::invalid;
+    }
+    return actual == expected ? TrailerStatus::ok : TrailerStatus::mismatch;
+}
+
+bool Reader::is_hard_error(TrailerStatus status) const noexcept
+{
+    return status == TrailerStatus::invalid ||
+           (status == TrailerStatus::mismatch && !options_.tolerant);
+}
+
+void Reader::enforce_trailer(TrailerStatus status, std::string_view code, std::string_view tag,
+                             std::size_t element)
+{
+    if (is_hard_error(status)) {
+        raise(code, tag, element);
+    }
+    if (status == TrailerStatus::mismatch) {
+        add_warning(code);
+    }
+}
+
+void Reader::raise(std::string_view code, std::string_view tag, std::size_t element) const
+{
+    throw Error(Issue{
+        .code = code,
+        .segment = tag,
+        .element = element,
+        .segment_index = next_segment_index_,
+        .byte_offset = current_offset_,
+    });
+}
+
+void Reader::add_warning(std::string_view code) { current_.warnings.push_back(code); }
+
+} // namespace x12

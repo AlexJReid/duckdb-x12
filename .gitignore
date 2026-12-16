@@ -1,0 +1,4 @@
+build/
+third_party/libduckdb/
+compile_commands.json
+.cache/
