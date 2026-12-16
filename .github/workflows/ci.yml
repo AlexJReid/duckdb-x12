@@ -83,10 +83,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           pattern: x12-*
           path: artifacts
+
+      - name: Sign and package extension binaries
+        env:
+          DUCKDB_EXTENSION_SIGNING_PK: ${{ secrets.DUCKDB_EXTENSION_SIGNING_PK }}
+        run: |
+          python3 scripts/package_release.py "$DUCKDB_VERSION" linux_amd64 linux_arm64 osx_arm64 windows_amd64
+          tar -czf release/x12-extension-repository.tar.gz -C release/repository .
 
       - name: Publish extension binaries
         env:
@@ -95,13 +106,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         shell: bash
         run: |
-          mkdir release
-          for platform in linux_amd64 linux_arm64 osx_arm64 windows_amd64; do
-            cp "artifacts/x12-$platform/x12.duckdb_extension" "release/x12-$platform.duckdb_extension"
-          done
+          assets=(release/*.duckdb_extension release/x12-extension-repository.tar.gz)
 
           if gh release view -- "$TAG" >/dev/null; then
-            gh release upload --clobber -- "$TAG" release/*.duckdb_extension
+            gh release upload --clobber -- "$TAG" "${assets[@]}"
           else
-            gh release create --verify-tag --generate-notes -- "$TAG" release/*.duckdb_extension
+            gh release create --verify-tag --generate-notes -- "$TAG" "${assets[@]}"
           fi

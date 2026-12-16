@@ -23,7 +23,26 @@ As you can see, it's not going to win any prizes for beauty.
 
 ## Getting started
 
-Grab `x12.duckdb_extension` for your platform (`osx_arm64`, `linux_amd64`, `linux_arm64`, or `windows_amd64`) from the [Releases](../../releases) page (requires DuckDB 2.0 or newer; or [build from source](#build)). The extension isn't signed yet, so start the DuckDB CLI with `-unsigned`, load the binary, and query a file:
+For DuckDB 2.0.1, download `x12-extension-repository.tar.gz` from [Releases](../../releases)
+and extract it into its own directory. Register that directory as a trusted repository.
+Use its absolute path, or the HTTPS URL if you host the extracted files.
+
+```sql
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY x12_repo WITH PREFIX '/absolute/path/to/extracted/repository';
+INSTALL AND LOAD x12 FROM x12_repo;
+
+SELECT segment_index, tag, elements
+FROM read_x12('samples/orders.edi')
+LIMIT 5;
+```
+
+In later sessions, use `LOAD x12 FROM x12_repo;`. The archive includes Linux x64 and
+arm64, macOS arm64, and Windows x64. Its repository layout targets the DuckDB version
+used by release CI.
+
+For a direct local load of a standalone release binary or a [source build](#build),
+start the DuckDB CLI with `-unsigned`:
 
 ```sh
 duckdb -unsigned
