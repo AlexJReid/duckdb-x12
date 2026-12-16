@@ -1,6 +1,6 @@
 # duckdb-x12
 
-Query X12 EDI straight from DuckDB. One row per segment, envelopes and all.
+Query X12 EDI straight from DuckDB. You get one row per segment, envelopes and all. Query the elements directly with SQL or map them to typed columns and export the results to Parquet.
 
 ![DuckDB CLI showing the first five X12 segments and a purchase order query returning SKUs and quantities](duckterminal.png)
 
@@ -53,6 +53,17 @@ FROM read_blob('samples/*.edi') f, unnest(x12_parse(f.content)) AS u(s);
 Every row carries its envelope (interchange, group and transaction indexes, control numbers, sender, receiver, version) next to `segment_index`, `byte_offset`, `tag` and `elements`. `elements[1]` is element 01, which is the one nice thing about 1-based lists.
 
 Envelopes are checked strictly: counts, control numbers, nesting. `tolerant = true` lets mismatched trailers through as `warnings` instead, and `empty_as_null = true` maps empty elements (`**`) to `NULL` instead of `''`. Text that isn't UTF-8 is read as Windows-1252 and flagged. Errors give a code and a position, never the data.
+
+## Use cases
+
+- **Query EDI in place.** Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner.
+- **Reconcile transactions.** Group segments into invoice headers, line items, and charges, then compare the calculated total with the total reported in `TDS`.
+- **Build Parquet datasets.** Map elements to named, typed columns and export the result with DuckDB's `COPY`. For example, after creating the [810 invoice views](#810-invoice) below, export one row per invoice line item:
+
+  ```sql
+  COPY (SELECT * FROM v_810_lines)
+  TO 'invoice_lines.parquet' (FORMAT PARQUET);
+  ```
 
 ## Example views and queries
 
