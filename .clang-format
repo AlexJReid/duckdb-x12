@@ -1,0 +1,15 @@
+BasedOnStyle: LLVM
+
+IndentWidth: 4
+ContinuationIndentWidth: 4
+UseTab: Never
+ColumnLimit: 100
+
+# Classic C/K&R style: function braces on their own line, control-flow braces
+# attached to the statement (`if (...) {`), not Allman.
+BreakBeforeBraces: Linux
+
+PointerAlignment: Right
+SpaceBeforeParens: ControlStatements
+IndentCaseLabels: false
+SortIncludes: Never
