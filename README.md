@@ -358,6 +358,17 @@ Apple M2 (8 cores, 16 GB), Clang 22.1.5 release build, DuckDB 2.0.1. Synthetic 8
 | `count(*)`, 4 files in parallel | 1.01 | 1018 | 44.7 |
 | `x12_parse` over `read_blob`, one file | 5.29 | 48 | 2.1 |
 
+Apple M4 (10 cores), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
+
+| query | seconds | MB/s | M segments/s |
+|---|---:|---:|---:|
+| `count(*)`, one file | 0.63 | 410 | 18.7 |
+| tag + elements, one file | 1.04 | 247 | 11.3 |
+| wide, one file | 1.93 | 133 | 6.1 |
+| PO1 line items, one file | 1.15 | 222 | 10.1 |
+| `count(*)`, 4 files in parallel | 0.71 | 1446 | 66.0 |
+| `x12_parse` over `read_blob`, one file | 3.79 | 68 | 3.1 |
+
 `x12_parse` is slower because building nested structs through the C API is chatty. Treat all of it as directional, not a promise.
 
 ### Run it on your machine
