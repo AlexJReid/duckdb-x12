@@ -56,6 +56,8 @@ Envelopes are checked strictly: counts, control numbers, nesting. `tolerant = tr
 
 ## Use cases
 
+>You now have the power of SQL and DuckDB over your X12 files.
+
 - **Query EDI in place.** Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner.
 - **Reconcile transactions.** Group segments into invoice headers, line items, and charges, then compare the calculated total with the total reported in `TDS`.
 - **Build Parquet datasets.** Map elements to named, typed columns and export the result with DuckDB's `COPY`. For example, after creating the [810 invoice views](#810-invoice) below, export one row per invoice line item:
