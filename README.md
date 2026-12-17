@@ -1,4 +1,4 @@
-# duckdb-x12
+# duckdb-x12-scanner
 
 **Use DuckDB over X12 files.**
 
@@ -47,8 +47,8 @@ examples from the root of this checkout so the relative file paths resolve.
 
 ```sql
 SET allow_extension_repositories = 'allowed';
-CREATE EXTENSION REPOSITORY x12_repo WITH PREFIX 'https://alexjreid.github.io/duckdb-x12';
-INSTALL AND LOAD x12 FROM x12_repo;
+CREATE EXTENSION REPOSITORY x12_repo WITH PREFIX 'https://alexjreid.github.io/duckdb-x12-scanner';
+INSTALL AND LOAD x12_scanner FROM x12_repo;
 
 SELECT segment_index, tag, elements
 FROM read_x12('samples/orders.edi')
@@ -56,9 +56,13 @@ LIMIT 5;
 ```
 
 In later sessions, set `allow_extension_repositories` as above and run
-`LOAD x12 FROM x12_repo;`.
+`LOAD x12_scanner FROM x12_repo;`.
 
-For an offline install, extract the [signed repository archive](https://github.com/AlexJReid/duckdb-x12/releases/latest/download/x12-extension-repository.tar.gz)
+You can also load the community `x12` extension in the same session. It
+provides `x12_transaction_type`, `x12_delimiters`, `x12_segment_count`, and
+`x12_elements`. This extension provides `read_x12`, `x12_parse`, and `x12_pair`.
+
+For an offline install, extract the [signed repository archive](https://github.com/AlexJReid/duckdb-x12-scanner/releases/latest/download/x12-scanner-extension-repository.tar.gz)
 and use the extracted directory's absolute path as the prefix.
 
 For a direct local load of a [source build](#build), start the DuckDB CLI
@@ -69,7 +73,7 @@ duckdb -unsigned
 ```
 
 ```sql
-LOAD './build/release/extension/x12/x12.duckdb_extension';
+LOAD './build/release/extension/x12_scanner/x12_scanner.duckdb_extension';
 
 SELECT segment_index, tag, elements
 FROM read_x12('samples/orders.edi')
@@ -356,7 +360,7 @@ make GEN=ninja OVERRIDE_GIT_DESCRIBE=v2.0.1
 make test_release
 ```
 
-The build produces `build/release/extension/x12/x12.duckdb_extension`, which
+The build produces `build/release/extension/x12_scanner/x12_scanner.duckdb_extension`, which
 you can load with `duckdb -unsigned`. Set `DUCKDB_SRCDIR` and `CI_TOOLS_DIR`
 on the Make command line to use existing checkouts. DuckDB's test runner reads
 the SQLLogicTests in `test/sql/`. If you have a `build/release` directory

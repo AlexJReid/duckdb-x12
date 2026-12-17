@@ -5,7 +5,7 @@
 namespace duckdb
 {
 
-class X12Extension final : public Extension
+class X12ScannerExtension final : public Extension
 {
   public:
     void Load(ExtensionLoader &loader) override;

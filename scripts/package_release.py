@@ -67,13 +67,13 @@ def main() -> None:
         )
 
         for platform in args.platforms:
-            artifact_dir = f"x12-v{args.duckdb_version}-extension-{platform}"
-            artifact = Path("artifacts") / artifact_dir / "x12.duckdb_extension"
+            artifact_dir = f"x12_scanner-v{args.duckdb_version}-extension-{platform}"
+            artifact = Path("artifacts") / artifact_dir / "x12_scanner.duckdb_extension"
             signed = sign(artifact.read_bytes(), key, public_key)
-            (release / f"x12-{platform}.duckdb_extension").write_bytes(signed)
+            (release / f"x12_scanner-{platform}.duckdb_extension").write_bytes(signed)
             destination = repository / f"v{args.duckdb_version}" / platform
             destination.mkdir(parents=True)
-            with gzip.open(destination / "x12.duckdb_extension.gz", "wb") as output:
+            with gzip.open(destination / "x12_scanner.duckdb_extension.gz", "wb") as output:
                 output.write(signed)
 
 

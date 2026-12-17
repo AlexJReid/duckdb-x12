@@ -2,7 +2,7 @@
 # description: Query X12 files and parse X12 values
 # group: [sql]
 
-require x12
+require x12_scanner
 
 # The scan must produce rows even when DuckDB projects no columns.
 query I
@@ -71,7 +71,7 @@ NEXT_SENDER
 TEST_SENDER
 
 query I
-SELECT extension_version <> '' FROM duckdb_extensions() WHERE extension_name = 'x12';
+SELECT extension_version <> '' FROM duckdb_extensions() WHERE extension_name = 'x12_scanner';
 ----
 true
 

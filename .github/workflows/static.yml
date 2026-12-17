@@ -39,13 +39,13 @@ jobs:
       - name: Extract signed DuckDB repository
         run: |
           curl -fL --retry 3 \
-            -o x12-extension-repository.tar.gz \
-            "https://github.com/${{ github.repository }}/releases/latest/download/x12-extension-repository.tar.gz"
+            -o x12-scanner-extension-repository.tar.gz \
+            "https://github.com/${{ github.repository }}/releases/latest/download/x12-scanner-extension-repository.tar.gz"
           mkdir -p _site
-          tar -xzf x12-extension-repository.tar.gz -C _site
+          tar -xzf x12-scanner-extension-repository.tar.gz -C _site
           test -s _site/.well-known/duckdb-extension-repo.json
           for platform in linux_amd64 linux_arm64 osx_arm64 windows_amd64; do
-            test -s _site/v*/"$platform"/x12.duckdb_extension.gz
+            test -s _site/v*/"$platform"/x12_scanner.duckdb_extension.gz
           done
 
       - name: Upload artifact

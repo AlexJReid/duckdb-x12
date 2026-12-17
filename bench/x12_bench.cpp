@@ -1,5 +1,5 @@
 // Generates synthetic X12 855 files, then times read_x12 and x12_parse queries through libduckdb.
-// Usage: x12_bench <x12.duckdb_extension> [megabytes per file, default 256] [files, default 4]
+// Usage: x12_bench <x12_scanner.duckdb_extension> [megabytes per file, default 256] [files, default 4]
 #include "duckdb.h"
 
 #include <algorithm>
@@ -75,7 +75,7 @@ std::uint64_t generate(const fs::path &path, std::uint64_t bytes)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: x12_bench <x12.duckdb_extension> [MB per file] [files]\n");
+        std::fprintf(stderr, "usage: x12_bench <x12_scanner.duckdb_extension> [MB per file] [files]\n");
         return 2;
     }
     const std::uint64_t megabytes = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 256;
