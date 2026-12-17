@@ -58,10 +58,6 @@ LIMIT 5;
 In later sessions, set `allow_extension_repositories` as above and run
 `LOAD x12_scanner FROM x12_repo;`.
 
-You can also load the community `x12` extension in the same session. It
-provides `x12_transaction_type`, `x12_delimiters`, `x12_segment_count`, and
-`x12_elements`. This extension provides `read_x12`, `x12_parse`, and `x12_pair`.
-
 For an offline install, extract the [signed repository archive](https://github.com/AlexJReid/duckdb-x12-scanner/releases/latest/download/x12-scanner-extension-repository.tar.gz)
 and use the extracted directory's absolute path as the prefix.
 
@@ -80,6 +76,24 @@ FROM read_x12('samples/orders.edi')
 LIMIT 5;
 ```
 
+## Which extension should I use?
+
+`x12_scanner` works at the segment level across X12 transaction sets. Its
+low-level table function, `read_x12`, streams segment rows and validates
+envelopes. The business context comes from the SQL views and helper macros you
+write for each transaction set and trading partner. The
+[invoice views below](#810-invoice) show how to turn those rows into headers,
+line items, and charges.
+
+The community `x12` extension handles lookups such as the first transaction
+type, delimiters, segment count, or elements from a particular segment in a
+column of X12 or UN-EDIFACT text. It can run alongside `x12_scanner` in the same
+DuckDB session. [Community `x12`](https://duckdb.org/community_extensions/extensions/x12)
+
+For X12 835 remittances, `oxedi` provides ready-made tables for claims,
+services, payments, and adjustments, and can write 835 files.
+[Community `oxedi`](https://duckdb.org/community_extensions/extensions/oxedi)
+
 ## Usage
 
 ```sql
@@ -96,6 +110,11 @@ FROM read_blob('samples/*.edi') f, unnest(x12_parse(f.content)) AS u(s);
 Every row carries its envelope (interchange, group and transaction indexes, control numbers, sender, receiver, version) next to `segment_index`, `byte_offset`, `tag` and `elements`. `elements[1]` is element 01, which is the one nice thing about 1-based lists.
 
 Envelopes are checked strictly: counts, control numbers, nesting. `tolerant = true` lets mismatched trailers through as `warnings` instead, and `empty_as_null = true` maps empty elements (`**`) to `NULL` instead of `''`. Text that isn't UTF-8 is read as Windows-1252 and flagged. Errors give a code and a position, never the data.
+
+The default size limit is 64 MiB per transaction or segment. Set the named
+`max_transaction_bytes` option on `read_x12` to change it. `x12_parse` accepts
+`VARCHAR` or `BLOB` and uses the default limit, with `tolerant` and
+`empty_as_null` as its second and third positional arguments.
 
 ## Example views and queries
 
