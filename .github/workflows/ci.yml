@@ -23,18 +23,28 @@ env:
   CMAKE_CXX_COMPILER_LAUNCHER: ccache
 
 jobs:
-  build:
+  distribution:
+    name: DuckDB extension distribution
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    with:
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
+      extension_name: x12
+      reduced_ci_mode: disabled
+
+  benchmarks:
+    if: inputs.bench
+    needs: distribution
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-amd64, os: ubuntu-24.04, platform: linux_amd64, preset: release }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, platform: linux_arm64, preset: release }
-          - { name: osx-arm64, os: macos-15, platform: osx_arm64, preset: release }
-          - { name: windows-amd64, os: windows-2025, platform: windows_amd64, preset: release, duckdb: windows-amd64 }
-          - { name: linux-asan, os: ubuntu-24.04, platform: linux_amd64, preset: asan }
+          - { name: linux-amd64, os: ubuntu-24.04, platform: linux_amd64 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, platform: linux_arm64 }
+          - { name: osx-arm64, os: macos-15, platform: osx_arm64 }
+          - { name: windows-amd64, os: windows-2025, platform: windows_amd64, duckdb: windows-amd64 }
     defaults:
       run:
         shell: bash
@@ -51,7 +61,7 @@ jobs:
       # One cache per platform and preset; restore-keys let a changed source tree start warm.
       - uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: ${{ matrix.name }}-${{ matrix.preset }}
+          key: ${{ matrix.name }}-release
           max-size: 200M
 
       # libduckdb only changes with the pinned version or the script that fetches it.
@@ -64,23 +74,25 @@ jobs:
       - if: steps.libduckdb.outputs.cache-hit != 'true'
         run: scripts/download_duckdb.sh "$DUCKDB_VERSION" third_party/libduckdb ${{ matrix.duckdb }}
 
-      - run: cmake --preset ${{ matrix.preset }}
-      - run: cmake --build --preset ${{ matrix.preset }}
-      - run: ctest --preset ${{ matrix.preset }}
-
-      - if: matrix.preset == 'release'
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
-          name: x12-${{ matrix.platform }}
-          path: build/release/x12.duckdb_extension
-          if-no-files-found: error
+          name: x12-v${{ env.DUCKDB_VERSION }}-extension-${{ matrix.platform }}
+          path: build/release/extension/x12
 
-      - if: matrix.preset == 'release' && inputs.bench
-        run: scripts/bench.sh 128 4 | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: scripts/bench.sh 128 4 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  core-asan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lukka/get-cmake@latest
+      - run: cmake --preset asan
+      - run: cmake --build --preset asan
+      - run: ctest --preset asan --timeout 60
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [distribution, core-asan]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -89,9 +101,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
-          pattern: x12-*
+          pattern: x12-v${{ env.DUCKDB_VERSION }}-extension-*
           path: artifacts
 
       - name: Sign and package extension binaries

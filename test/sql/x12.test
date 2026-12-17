@@ -1,0 +1,201 @@
+# name: test/sql/x12.test
+# description: Query X12 files and parse X12 values
+# group: [sql]
+
+require x12
+
+# The scan must produce rows even when DuckDB projects no columns.
+query I
+SELECT count(*) FROM read_x12('test/fixtures/order_ack_855.edi');
+----
+14
+
+query TT
+SELECT tag, elements[7]
+FROM read_x12('test/fixtures/order_ack_855.edi', empty_as_null = true)
+WHERE tag = 'PO1' AND elements[5] IS NULL
+ORDER BY segment_index LIMIT 1;
+----
+PO1	SKU-4410
+
+query I
+SELECT count(DISTINCT filename)
+FROM read_x12(['test/fixtures/order_ack_855.edi', 'test/fixtures/catalog_832.edi',
+              'test/fixtures/claims_837_multi.edi']);
+----
+3
+
+query TT
+SELECT tag, warnings[1]
+FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true)
+WHERE len(warnings) > 0;
+----
+GE	X12.ENVELOPE.GE_CONTROL
+
+statement error
+SELECT * FROM read_x12('test/fixtures/invalid_855_se_count.edi');
+----
+X12.ENVELOPE.SE_COUNT at segment
+
+query ITI
+SELECT len(x12_parse(content)), x12_parse(content)[5].elements[7],
+       x12_parse(content, false, true)[5].elements[5] IS NULL
+FROM read_text('test/fixtures/order_ack_855.edi');
+----
+14	SKU-4410	true
+
+query I
+SELECT len(list_filter(x12_parse(content), lambda s: list_contains(s.warnings, 'X12.TEXT.WINDOWS_1252')))
+FROM read_blob('test/fixtures/catalog_832_cp1252.edi');
+----
+2
+
+query TI
+SELECT x12_pair([NULL, 'x', 'VN', '123'], 1, 'VN'),
+       x12_pair(['VN', NULL], 1, 'VN') IS NULL;
+----
+123	true
+
+# Sender IDs must remain specific to each input when envelope indexes restart.
+query T
+WITH docs AS (
+    SELECT replace(content, 'APEX_SUPPLY', sender) AS content
+    FROM read_text('test/fixtures/order_ack_855.edi'),
+         (VALUES ('TEST_SENDER'), ('NEXT_SENDER')) inputs(sender)
+)
+SELECT (x12_parse(content))[1].sender_id
+FROM docs
+ORDER BY 1;
+----
+NEXT_SENDER
+TEST_SENDER
+
+query I
+SELECT extension_version <> '' FROM duckdb_extensions() WHERE extension_name = 'x12';
+----
+true
+
+query T
+SELECT string_agg(tag, ' ' ORDER BY segment_index)
+FROM read_x12('test/fixtures/order_ack_855.edi')
+WHERE segment_index <= 4;
+----
+ISA GS ST BAK
+
+query TI
+SELECT elements[7], elements[5] = ''
+FROM read_x12('test/fixtures/order_ack_855.edi')
+WHERE tag = 'PO1' ORDER BY segment_index LIMIT 1;
+----
+SKU-4410	true
+
+query TTT
+SELECT transaction_type, transaction_control, version
+FROM read_x12('test/fixtures/order_ack_855.edi') WHERE tag = 'BAK';
+----
+855	0001	004010
+
+query TTTI
+SELECT sender_id, receiver_id, component_separator, filename = 'test/fixtures/order_ack_855.edi'
+FROM read_x12('test/fixtures/order_ack_855.edi') WHERE tag = 'ISA';
+----
+APEX_SUPPLY	NORTHSTAR_RET	:	true
+
+query I
+SELECT count(*) FROM read_x12('test/fixtures/order_ack_855.edi') WHERE transaction_index IS NULL;
+----
+4
+
+query I
+SELECT max(interchange_index) FROM read_x12('test/fixtures/claims_837_multi.edi');
+----
+2
+
+statement error
+SELECT * FROM read_x12(123);
+----
+read_x12: path must be VARCHAR
+
+statement error
+SELECT * FROM read_x12([123]);
+----
+read_x12: paths must be VARCHAR
+
+statement error
+SELECT * FROM read_x12('test/fixtures/invalid_855_se_count.edi');
+----
+invalid_855_se_count.edi
+
+statement error
+SELECT * FROM read_x12('test/fixtures/order_ack_855.edi', max_transaction_bytes = 64);
+----
+X12.LIMIT.TRANSACTION_TOO_LARGE
+
+statement error
+SELECT * FROM read_x12('test/fixtures/nonexistent.edi');
+----
+nonexistent.edi
+
+query I
+SELECT count(*) FROM read_x12('test/fixtures/catalog_832_cp1252.edi')
+WHERE list_contains(warnings, 'X12.TEXT.WINDOWS_1252');
+----
+2
+
+query TI
+SELECT x12_parse(content)[3].transaction_type, x12_parse(NULL::VARCHAR) IS NULL
+FROM read_text('test/fixtures/order_ack_855.edi');
+----
+855	true
+
+query I
+SELECT count_if(x12_parse(content, tolerant) IS NULL)
+FROM read_text('test/fixtures/order_ack_855.edi'), (VALUES (false), (NULL::BOOLEAN)) flags(tolerant);
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM read_blob('test/fixtures/catalog_832*.edi')),
+       count(*) = (SELECT count(*) FROM read_x12([
+           'test/fixtures/catalog_832.edi', 'test/fixtures/catalog_832_cp1252.edi']))
+FROM read_blob('test/fixtures/catalog_832*.edi') AS files, unnest(x12_parse(files.content));
+----
+2	true
+
+query I
+SELECT len(x12_parse(content)) =
+       (SELECT count(*) FROM read_x12('test/fixtures/catalog_832_cp1252.edi'))
+FROM read_blob('test/fixtures/catalog_832_cp1252.edi');
+----
+true
+
+query I
+SELECT len(list_filter(x12_parse(content, true), lambda s: len(s.warnings) > 0))
+FROM read_text('test/fixtures/warn_855_ge_control.edi');
+----
+1
+
+statement error
+SELECT x12_parse(content) FROM read_text('test/fixtures/invalid_855_se_count.edi');
+----
+x12_parse: X12.ENVELOPE.SE_COUNT
+
+query TTI
+SELECT x12_pair(elements, 6, 'VN'), x12_pair(elements, 6, 'UP'),
+       x12_pair(elements, 6, 'BP') IS NULL
+FROM read_x12('test/fixtures/invoice_810_legacy.edi')
+WHERE tag = 'IT1' ORDER BY segment_index;
+----
+SKU-4410	012345678905	true
+SKU-7825	098765432109	true
+
+query IIIIIII
+SELECT x12_pair(['a', 'VN', '123', 'UP'], 2, 'UP') IS NULL,
+       x12_pair(['VN', ''], 1, 'VN') = '',
+       x12_pair(NULL::VARCHAR[], 1, 'VN') IS NULL,
+       x12_pair(['VN', '123'], 0, 'VN') IS NULL,
+       x12_pair(['VN', '123'], -5, 'VN') IS NULL,
+       x12_pair(['VN', '123'], NULL::BIGINT, 'VN') IS NULL,
+       x12_pair(['VN', '123'], 1, NULL::VARCHAR) IS NULL;
+----
+true	true	true	true	true	true	true

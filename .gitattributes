@@ -1,4 +1,4 @@
 # Fixtures are byte-exact: offsets, terminators and encodings are what the tests check.
-tests/fixtures/** -text
+test/fixtures/** -text
 *.edi -text
 *.sh text eol=lf

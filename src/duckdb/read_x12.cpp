@@ -1,0 +1,191 @@
+#include "columns.hpp"
+#include "functions.hpp"
+#include "x12/reader.hpp"
+
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <limits>
+#include <optional>
+#include <vector>
+
+namespace duckdb_x12
+{
+namespace
+{
+
+using namespace duckdb;
+
+struct BindData final : TableFunctionData {
+    std::vector<std::string> paths;
+    x12::Options options;
+    bool empty_as_null = false;
+};
+
+struct GlobalState final : GlobalTableFunctionState {
+    explicit GlobalState(idx_t files) : file_count(files) {}
+    idx_t MaxThreads() const override { return std::max<idx_t>(1, file_count); }
+
+    idx_t file_count;
+    std::atomic<std::size_t> next_input{0};
+};
+
+class FileSource final : public x12::ByteSource
+{
+  public:
+    FileSource(ClientContext &context, const std::string &path)
+        : file_(FileSystem::GetFileSystem(context).OpenFile(path, FileFlags::FILE_FLAGS_READ))
+    {
+    }
+
+    std::size_t read(std::span<char> out) override
+    {
+        const auto bytes = file_->Read(out.data(), out.size());
+        if (bytes < 0) {
+            throw IOException("read_x12: read failed for '%s'", file_->GetPath());
+        }
+        return static_cast<std::size_t>(bytes);
+    }
+
+  private:
+    unique_ptr<FileHandle> file_;
+};
+
+// Each worker owns a whole file at a time. Keep the source alive until its reader is done.
+struct LocalState final : LocalTableFunctionState {
+    explicit LocalState(const vector<column_t> &ids) : projected(ids), writers(ids.size()) {}
+
+    vector<column_t> projected;
+    std::vector<ColumnWriter> writers;
+    const std::string *path = nullptr;
+    std::optional<FileSource> source;
+    std::optional<x12::Reader> reader;
+};
+
+unique_ptr<FunctionData> bind_read_x12(ClientContext &, TableFunctionBindInput &input,
+                                       vector<LogicalType> &types, vector<Identifier> &names)
+{
+    auto bind = make_uniq<BindData>();
+    const auto &arg = input.inputs[0];
+    if (arg.IsNull()) {
+        throw BinderException("read_x12: path must not be NULL");
+    }
+    if (arg.type().id() == LogicalTypeId::LIST) {
+        for (const auto &item : ListValue::GetChildren(arg)) {
+            if (item.IsNull()) {
+                throw BinderException("read_x12: paths must not be NULL");
+            }
+            if (item.type().id() != LogicalTypeId::VARCHAR) {
+                throw BinderException("read_x12: paths must be VARCHAR");
+            }
+            bind->paths.push_back(StringValue::Get(item));
+        }
+    } else if (arg.type().id() == LogicalTypeId::VARCHAR) {
+        bind->paths.push_back(StringValue::Get(arg));
+    } else {
+        throw BinderException("read_x12: path must be VARCHAR or VARCHAR[]");
+    }
+
+    for (const auto &[name, value] : input.named_parameters) {
+        if (value.IsNull()) {
+            continue;
+        }
+        if (name == "tolerant") {
+            bind->options.tolerant = value.GetValue<bool>();
+        } else if (name == "empty_as_null") {
+            bind->empty_as_null = value.GetValue<bool>();
+        } else if (name == "max_transaction_bytes") {
+            const auto bytes = value.GetValue<std::uint64_t>();
+            if (bytes == 0) {
+                throw BinderException("max_transaction_bytes must be positive");
+            }
+            bind->options.max_transaction_bytes = static_cast<std::size_t>(
+                std::min<std::uint64_t>(bytes, std::numeric_limits<std::size_t>::max()));
+        }
+    }
+    for (const auto &column : columns) {
+        names.emplace_back(column.name);
+        types.push_back(column_type(column));
+    }
+    return bind;
+}
+
+unique_ptr<GlobalTableFunctionState> init_global(ClientContext &, TableFunctionInitInput &input)
+{
+    return make_uniq<GlobalState>(input.bind_data->Cast<BindData>().paths.size());
+}
+
+unique_ptr<LocalTableFunctionState> init_local(ExecutionContext &, TableFunctionInitInput &input,
+                                               GlobalTableFunctionState *)
+{
+    return make_uniq<LocalState>(input.column_ids);
+}
+
+void scan(ClientContext &context, TableFunctionInput &input, DataChunk &output)
+{
+    const auto &bind = input.bind_data->Cast<BindData>();
+    auto &global = input.global_state->Cast<GlobalState>();
+    auto &local = input.local_state->Cast<LocalState>();
+    for (std::size_t i = 0; i < local.projected.size(); ++i) {
+        local.writers[i].init(output.data[i], local.projected[i]);
+    }
+
+    idx_t row = 0;
+    const auto capacity = output.GetCapacity();
+    while (row < capacity) {
+        if (!local.reader) {
+            const auto index = global.next_input.fetch_add(1, std::memory_order_relaxed);
+            if (index >= bind.paths.size()) {
+                break;
+            }
+            local.path = &bind.paths[index];
+            local.source.emplace(context, *local.path);
+            local.reader.emplace(*local.source, bind.options);
+        }
+
+        const x12::Segment *segment;
+        try {
+            segment = local.reader->next();
+        } catch (const x12::Error &error) {
+            throw InvalidInputException("%s in '%s'", error.what(), *local.path);
+        }
+        if (!segment) {
+            local.reader.reset();
+            local.source.reset();
+            // Envelope indexes used by the writers' caches restart in each file.
+            // Only return an empty chunk when this worker has exhausted all files.
+            if (row > 0) {
+                break;
+            }
+            continue;
+        }
+        for (auto &writer : local.writers) {
+            write_field(writer, row, local.path, *local.reader, *segment, bind.empty_as_null);
+        }
+        ++row;
+    }
+    for (auto &writer : local.writers) {
+        writer.finish();
+    }
+    output.SetChildCardinality(row);
+}
+
+} // namespace
+
+void register_read_x12(duckdb::ExtensionLoader &loader)
+{
+    duckdb::TableFunction function("read_x12", {duckdb::LogicalType::ANY}, scan, bind_read_x12,
+                                   init_global, init_local);
+    function.GetSignature().WithTypedKwargs("options", [](duckdb::TypedKwargs &options) {
+        options.Add("tolerant", duckdb::LogicalType::BOOLEAN)
+            .Add("empty_as_null", duckdb::LogicalType::BOOLEAN)
+            .Add("max_transaction_bytes", duckdb::LogicalType::UBIGINT);
+    });
+    function.projection_pushdown = true;
+    loader.RegisterFunction(std::move(function));
+}
+
+} // namespace duckdb_x12
