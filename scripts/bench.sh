@@ -2,7 +2,6 @@
 # Benchmark a release extension. Usage: scripts/bench.sh [MB per file] [files]
 set -eu
 cd "$(dirname "$0")/.."
-[ -f third_party/libduckdb/duckdb.h ] || scripts/download_duckdb.sh 2.0.1
 run_quiet() {
     log=$(mktemp)
     if ! "$@" >"$log" 2>&1; then
@@ -16,10 +15,13 @@ extension=${DUCKDB_X12_EXTENSION:-"$PWD/build/release/extension/x12/x12.duckdb_e
 if [ ! -f "$extension" ]; then
     if [ -n "${DUCKDB_X12_EXTENSION:-}" ]; then
         echo "extension does not exist: $extension" >&2
-        exit 1
+    else
+        echo "release extension does not exist: $extension" >&2
+        echo "Build it using the README's build instructions, or set DUCKDB_X12_EXTENSION." >&2
     fi
-    run_quiet make release
+    exit 1
 fi
+[ -f third_party/libduckdb/duckdb.h ] || scripts/download_duckdb.sh 2.0.1
 run_quiet cmake --preset release
 run_quiet cmake --build --preset release --target x12_bench
 cache=build/check/release/CMakeCache.txt
@@ -34,8 +36,8 @@ case "$(uname -s)" in
 MINGW* | MSYS* | CYGWIN*) PATH="$PWD/third_party/libduckdb:$PATH" ;; # duckdb.dll
 esac
 if [ "$(uname -s)" = Darwin ]; then
-    cpu=$(sysctl -n machdep.cpu.brand_string)
-    cores=$(sysctl -n hw.ncpu)
+    cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null) || cpu=$(uname -m)
+    cores=$(sysctl -n hw.ncpu 2>/dev/null) || cores=$(getconf _NPROCESSORS_ONLN)
 else
     cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -n 1)
     cores=$(nproc)
