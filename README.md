@@ -76,7 +76,7 @@ FROM read_x12('samples/orders.edi')
 LIMIT 5;
 ```
 
-## Use it from DuckDB SQL
+## Usage
 
 ```sql
 -- A path, a list of paths, /dev/stdin, or s3:// and https:// with httpfs loaded.
@@ -95,6 +95,11 @@ Envelopes are checked strictly: counts, control numbers, nesting. `tolerant = tr
 
 ## Example views and queries
 
+The following sections demonstrate building up a SQL context, layering up the `x12_*` functions to create a natural working environment.
+Start by creating this view before running any of the following examples.
+
+> The examples were created by GenAI so may be verbose. Far better SQL is possible, outside of the scope of this repo. The important thing is that the functions reliably bring X12 to DuckDB.
+
 A few conventions make SQL on top of flat segments much cleaner:
 
 - **Empty elements**: pass `empty_as_null = true` to `read_x12` (or `x12_parse(content, tolerant, true)`) so empty `**` elements come back as `NULL` instead of `''`.
@@ -104,10 +109,7 @@ A few conventions make SQL on top of flat segments much cleaner:
 
 ### Staging view
 
-The following sections demonstrate building up a SQL context, layering up the `x12_*` functions to create a natural working environment.
-Start by creating this view before running any of the following examples.
-
-> The examples were created by GenAI so may be verbose. Far better SQL is possible, outside of the scope of this repo. The important thing is that the functions reliably bring X12 to DuckDB.
+Run this first.
 
 ```sql
 -- Point downstream views at read_x12(...) or a read_blob(...) glob.
