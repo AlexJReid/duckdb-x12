@@ -30,6 +30,11 @@ jobs:
       ci_tools_version: v2.0-cyanoptera
       extension_name: x12
       reduced_ci_mode: disabled
+      # Keep the distribution matrix aligned with the benchmark and release targets.
+      exclude_archs: 'windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+      runners: >-
+        {"linux_amd64":"ubuntu-24.04","linux_arm64":"ubuntu-24.04-arm",
+        "osx_arm64":"macos-15","windows_amd64":"windows-2025"}
 
   benchmarks:
     if: inputs.bench
