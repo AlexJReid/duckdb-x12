@@ -27,11 +27,14 @@ As you can see, it's not going to win any prizes for beauty. It is much more pal
 
 - **Query EDI in place.** Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner.
 - **Reconcile transactions.** Group segments into invoice headers, line items, and charges, then compare the calculated total with the total reported in `TDS`.
-- **Build Parquet datasets.** Map elements to named, typed columns, perhaps with views for ease of use... and export the result with DuckDB's `COPY`. For example, after creating the [810 invoice views](#810-invoice) below, export one row per invoice line item:
+- **Build Parquet or JSON datasets.** DuckDB is a Swiss Army knife! It can map, aggregate, clean, format, export... and that is not even scratching the surface. Map elements to named, typed columns, perhaps with views for ease of use, and export the result with `COPY`. For example, after creating the [810 invoice views](#810-invoice) below, export one row per invoice line item to Parquet, or dump an X12 file straight to `.ndjson`:
 
   ```sql
   COPY (SELECT * FROM v_810_lines)
   TO 'invoice_lines.parquet' (FORMAT PARQUET);
+
+  COPY (SELECT * FROM read_x12('samples/orders.edi'))
+  TO 'orders.ndjson' (FORMAT JSON);
   ```
 
 More examples [below](#example-views-and-queries).
@@ -332,6 +335,10 @@ WHERE tag = 'SV1';
 SELECT filename, sender_id, transaction_type, segment_index, tag, warnings
 FROM read_x12('samples/file.edi', tolerant = true)
 WHERE len(warnings) > 0;
+
+-- Export an X12 file as newline-delimited JSON (.ndjson).
+COPY (SELECT * FROM read_x12('samples/orders.edi'))
+TO 'orders.ndjson' (FORMAT JSON);
 ```
 
 ## Build
@@ -343,31 +350,53 @@ scripts/download_duckdb.sh 2.0.1
 cmake --preset release && cmake --build --preset release && ctest --preset release
 ```
 
-On macOS it picks up Homebrew LLVM if it's there. `--preset asan` builds with ASan and UBSan. It's unsigned, so load it with `duckdb -unsigned`.
+On macOS, the release build defaults to Apple Clang. The `asan` preset builds with ASan and UBSan and prefers Homebrew LLVM when available. If your release build is already configured with another compiler, run `cmake --fresh --preset release` to pick up the default. The extension is unsigned, so load it with `duckdb -unsigned`.
 
 ## Benchmarks
 
-Apple M2 (8 cores, 16 GB), Clang 22.1.5 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
+Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
 
 | query | seconds | MB/s | M segments/s |
 |---|---:|---:|---:|
-| `count(*)`, one file | 0.97 | 263 | 11.6 |
-| tag + elements, one file | 1.49 | 171 | 7.5 |
-| wide, one file | 2.71 | 94 | 4.1 |
-| PO1 line items, one file | 1.66 | 155 | 6.8 |
-| `count(*)`, 4 files in parallel | 1.01 | 1018 | 44.7 |
-| `x12_parse` over `read_blob`, one file | 5.29 | 48 | 2.1 |
+| `count(*)`, one file | 0.100 | 639 | 29.2 |
+| tag + elements, one file | 0.189 | 338 | 15.5 |
+| wide, one file | 0.326 | 196 | 9.0 |
+| PO1 line items, one file | 0.204 | 314 | 14.4 |
+| `count(*)`, 3 files in parallel | 0.109 | 1761 | 80.5 |
+| `x12_parse` over `read_blob`, one file | 0.442 | 145 | 6.6 |
+
+Apple M4 (10 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
+
+| query | seconds | MB/s | M segments/s |
+|---|---:|---:|---:|
+| `count(*)`, one file | 0.074 | 864 | 39.5 |
+| tag + elements, one file | 0.128 | 499 | 22.8 |
+| wide, one file | 0.214 | 299 | 13.7 |
+| PO1 line items, one file | 0.133 | 482 | 22.1 |
+| `count(*)`, 3 files in parallel | 0.085 | 2257 | 103.3 |
+| `x12_parse` over `read_blob`, one file | 0.282 | 227 | 10.4 |
+
+ARM Neoverse N1 (Linux aarch64, 2 cores), GCC 13.3.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
+
+| query | seconds | MB/s | M segments/s |
+|---|---:|---:|---:|
+| `count(*)`, one file | 0.240 | 266 | 12.2 |
+| tag + elements, one file | 0.452 | 142 | 6.5 |
+| wide, one file | 0.721 | 89 | 4.1 |
+| PO1 line items, one file | 0.486 | 132 | 6.0 |
+| `count(*)`, 3 files in parallel | 0.477 | 403 | 18.4 |
+| `x12_parse` over `read_blob`, one file | 1.351 | 47 | 2.2 |
 
 `x12_parse` is slower because building nested structs through the C API is chatty. Treat all of it as directional, not a promise.
 
 ### Run it on your machine
 
 ```sh
-# Defaults: 256 MB per file, 4 files (matches the table above)
+# Defaults: 256 MB per file, 4 files
 scripts/bench.sh
 
-# Smaller/faster run: 64 MB per file, 2 files
-scripts/bench.sh 64 2
+# Smaller/faster run, as in the tables above: 64 MB per file, 3 files
+scripts/bench.sh 64 3
 ```
 
 `scripts/bench.sh` downloads `libduckdb` if needed, builds the `release` preset (it refuses to benchmark non-Release builds), prints your CPU, core count, and compiler, and generates synthetic 855 files on the fly to time the same queries.

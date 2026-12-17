@@ -1,14 +1,15 @@
 cmake_minimum_required(VERSION 3.24)
 
-# On macOS, build with Homebrew LLVM unless told otherwise: Apple clang's ASan runtime deadlocks
-# at start-up on macOS 26. Must precede project().
+# Apple Clang's ASan runtime deadlocks at startup on macOS 26.
+# Select Homebrew LLVM for sanitizer builds before project().
 set(DUCKDB_X12_HOMEBREW_LLVM /opt/homebrew/opt/llvm)
-if(APPLE AND NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX}
+if(APPLE AND DUCKDB_X12_USE_HOMEBREW_LLVM
+   AND NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX}
    AND EXISTS ${DUCKDB_X12_HOMEBREW_LLVM}/bin/clang++)
     set(CMAKE_CXX_COMPILER ${DUCKDB_X12_HOMEBREW_LLVM}/bin/clang++)
 endif()
 
-project(duckdb_x12 VERSION 0.1.0 LANGUAGES CXX)
+project(duckdb_x12 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -76,13 +77,27 @@ else()
 endif()
 set(DUCKDB_X12_PLATFORM "${DUCKDB_X12_PLATFORM}" CACHE STRING "DuckDB platform name")
 
+set(DUCKDB_X12_VERSION "" CACHE STRING "Extension version (default: git describe --tags --always)")
+if(NOT DUCKDB_X12_VERSION)
+    execute_process(
+        COMMAND git describe --tags --always
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        OUTPUT_VARIABLE DUCKDB_X12_VERSION
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE DUCKDB_X12_GIT_RESULT)
+    if(NOT DUCKDB_X12_GIT_RESULT EQUAL 0 OR NOT DUCKDB_X12_VERSION)
+        set(DUCKDB_X12_VERSION "dev")
+    endif()
+endif()
+
 set(DUCKDB_X12_EXTENSION "${CMAKE_BINARY_DIR}/x12.duckdb_extension")
 add_custom_command(TARGET x12_extension POST_BUILD
     COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/scripts/append_metadata.py
         $<TARGET_FILE:x12_extension> ${DUCKDB_X12_EXTENSION}
         --platform ${DUCKDB_X12_PLATFORM}
         --api-version ${DUCKDB_X12_API_VERSION}
-        --extension-version v${PROJECT_VERSION}
+        --extension-version ${DUCKDB_X12_VERSION}
     COMMENT "Appending DuckDB extension metadata")
 
 enable_testing()
@@ -95,6 +110,8 @@ find_library(LIBDUCKDB duckdb PATHS ${DUCKDB_X12_LIBDUCKDB} NO_DEFAULT_PATH)
 if(LIBDUCKDB)
     add_executable(extension_tests tests/extension_tests.cpp)
     target_include_directories(extension_tests PRIVATE ${DUCKDB_X12_LIBDUCKDB})
+    target_compile_definitions(extension_tests PRIVATE
+        DUCKDB_X12_EXTENSION_VERSION="${DUCKDB_X12_VERSION}")
     target_link_libraries(extension_tests PRIVATE ${LIBDUCKDB} x12_warnings)
     set_target_properties(extension_tests PROPERTIES BUILD_RPATH ${DUCKDB_X12_LIBDUCKDB})
     add_dependencies(extension_tests x12_extension)

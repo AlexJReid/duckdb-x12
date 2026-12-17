@@ -3,8 +3,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 [ -f third_party/libduckdb/duckdb.h ] || scripts/download_duckdb.sh 2.0.1
-cmake --preset release >/dev/null
-cmake --build --preset release --target x12_bench >/dev/null
+run_quiet() {
+    log=$(mktemp)
+    if ! "$@" >"$log" 2>&1; then
+        cat "$log" >&2
+        rm -f "$log"
+        exit 1
+    fi
+    rm -f "$log"
+}
+run_quiet cmake --preset release
+run_quiet cmake --build --preset release --target x12_bench
 cache=build/release/CMakeCache.txt
 build_type=$(sed -n 's/^CMAKE_BUILD_TYPE:[A-Z]*=//p' "$cache")
 compiler=$(sed -En 's/^set\(CMAKE_CXX_COMPILER_(ID|VERSION) "(.*)"\)$/\2/p' \

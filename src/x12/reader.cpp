@@ -13,7 +13,7 @@
 namespace x12 {
 namespace {
 
-constexpr std::size_t kReadBufferBytes = 64u * 1024u;
+constexpr std::size_t kReadBufferBytes = 256u * 1024u;
 constexpr std::size_t kIsaRecordLength = 106;
 constexpr std::size_t kMaxControlLength = 63;
 constexpr std::size_t kMaxCountDigits = 31;
@@ -222,6 +222,35 @@ bool Reader::StreamCursor::skip_while(bool (*pred)(char) noexcept)
     }
 }
 
+bool Reader::StreamCursor::skip_inter_segment_ws(char term, bool eol_term)
+{
+    while (true) {
+        if (head_ == tail_ && !ensure(1)) {
+            return false;
+        }
+        const std::size_t start = head_;
+        if (!eol_term) {
+            while (head_ < tail_ && is_eol(buf_[head_])) {
+                head_++;
+            }
+        } else {
+            while (head_ < tail_) {
+                const char ch = buf_[head_];
+                if (ch == term || !(is_eol(ch) || ch == ' ' || ch == '\t')) {
+                    break;
+                }
+                head_++;
+            }
+        }
+        offset_ += head_ - start;
+        if (head_ < tail_) {
+            return true;
+        }
+        head_ = 0;
+        tail_ = 0;
+    }
+}
+
 void Reader::StreamCursor::consume_utf8_bom()
 {
     if (offset_ != 0) {
@@ -254,30 +283,58 @@ bool Reader::StreamCursor::read_exact(std::string &out, std::size_t count)
     return true;
 }
 
-Reader::ReadStatus Reader::StreamCursor::read_until(std::string &out, char delimiter,
-                                                    std::size_t max_bytes, bool &exceeded)
+Reader::ReadStatus Reader::StreamCursor::read_until(std::string_view &out, std::string &scratch,
+                                                    char delimiter, std::size_t max_bytes,
+                                                    bool &exceeded)
 {
-    out.clear();
     exceeded = false;
+    if (head_ == tail_ && !ensure(1)) {
+        out = {};
+        return ReadStatus::eof;
+    }
+
+    const std::string_view first_chunk = available();
+    const auto *first_hit =
+        static_cast<const char *>(std::memchr(first_chunk.data(), delimiter, first_chunk.size()));
+    if (first_hit != nullptr) {
+        const std::size_t run = static_cast<std::size_t>(first_hit - first_chunk.data());
+        if (run > max_bytes) {
+            exceeded = true;
+            return ReadStatus::unterminated;
+        }
+        out = std::string_view(first_chunk.data(), run);
+        advance(run + 1); // Consume the segment and its terminator; buffer stays valid until next ensure().
+        return ReadStatus::complete;
+    }
+
+    scratch.clear();
+    if (first_chunk.size() > max_bytes) {
+        exceeded = true;
+        return ReadStatus::unterminated;
+    }
+    scratch.append(first_chunk.data(), first_chunk.size());
+    advance(first_chunk.size());
 
     while (true) {
         if (head_ == tail_ && !ensure(1)) {
-            return out.empty() ? ReadStatus::eof : ReadStatus::unterminated;
+            out = scratch;
+            return scratch.empty() ? ReadStatus::eof : ReadStatus::unterminated;
         }
         const std::string_view chunk = available();
         const auto *hit = static_cast<const char *>(std::memchr(chunk.data(), delimiter, chunk.size()));
         const std::size_t run = hit != nullptr ? static_cast<std::size_t>(hit - chunk.data())
                                                : chunk.size();
-        if (run > max_bytes - std::min(out.size(), max_bytes)) {
+        if (run > max_bytes - scratch.size()) {
             exceeded = true;
             return ReadStatus::unterminated;
         }
         if (run > 0) {
-            out.append(chunk.data(), run);
+            scratch.append(chunk.data(), run);
             advance(run);
         }
         if (hit != nullptr) {
             advance(1); // Consume the segment terminator.
+            out = scratch;
             return ReadStatus::complete;
         }
     }
@@ -429,23 +486,16 @@ bool Reader::read_next_segment()
     const bool eol_term = is_eol(term);
 
     // Advance past inter-segment whitespace before recording byte_offset.
-    while (true) {
-        if (!cursor_.ensure(1)) {
-            current_offset_ = cursor_.offset();
-            raise("X12.ENVELOPE.IEA_MISSING", "IEA");
-        }
-        const char ch = cursor_.available().front();
-        if (ch != term && (is_eol(ch) || (eol_term && (ch == ' ' || ch == '\t')))) {
-            cursor_.advance(1);
-            continue;
-        }
-        break;
+    if (!cursor_.skip_inter_segment_ws(term, eol_term)) {
+        current_offset_ = cursor_.offset();
+        raise("X12.ENVELOPE.IEA_MISSING", "IEA");
     }
 
     current_offset_ = cursor_.offset();
     bool limit_hit = false;
+    std::string_view raw;
     const ReadStatus status =
-        cursor_.read_until(raw_segment_, term, options_.max_transaction_bytes, limit_hit);
+        cursor_.read_until(raw, raw_segment_, term, options_.max_transaction_bytes, limit_hit);
     if (limit_hit) {
         raise("X12.LIMIT.TRANSACTION_TOO_LARGE", "UNK");
     }
@@ -454,17 +504,16 @@ bool Reader::read_next_segment()
         raise("X12.ENVELOPE.IEA_MISSING", "IEA");
     }
 
-    if (raw_segment_.empty() || raw_segment_.front() == delimiters_.element) {
+    if (raw.empty() || raw.front() == delimiters_.element) {
         raise("X12.ENVELOPE.EMPTY_SEGMENT", "UNK");
     }
-    if (status == ReadStatus::complete && std::ranges::all_of(raw_segment_, is_whitespace)) {
+    if (status == ReadStatus::complete && is_whitespace(raw.front()) &&
+        std::ranges::all_of(raw, is_whitespace)) {
         return false;
     }
-    if (raw_segment_.find('\0') != std::string::npos) {
-        raise("X12.ENVELOPE.NUL_BYTE", "UNK");
-    }
 
-    split_and_decode(raw_segment_);
+    current_raw_size_ = raw.size();
+    split_and_decode(raw);
 
     if (status == ReadStatus::unterminated) {
         // Tolerant mode allows EOF to terminate a final, well-formed IEA with 2 numeric fields.
@@ -499,27 +548,38 @@ void Reader::split_and_decode(std::string_view raw)
     current_.elements.clear();
 
     const char sep = delimiters_.element;
-    const std::size_t first_sep = raw.find(sep);
-    if (first_sep == std::string_view::npos) {
-        current_.tag = raw;
-    } else {
-        current_.tag = raw.substr(0, first_sep);
-        std::size_t pos = first_sep + 1;
-        while (true) {
-            const std::size_t next_sep = raw.find(sep, pos);
-            if (next_sep == std::string_view::npos) {
-                current_.elements.push_back(raw.substr(pos));
-                break;
-            }
-            current_.elements.push_back(raw.substr(pos, next_sep - pos));
-            pos = next_sep + 1;
+    const char *const begin = raw.data();
+    const char *const end = begin + raw.size();
+    const char *field_start = begin;
+    bool have_tag = false;
+    unsigned int or_all = 0;
+
+    for (const char *p = begin; p < end; ++p) {
+        const char c = *p;
+        if (c == '\0') [[unlikely]] {
+            raise("X12.ENVELOPE.NUL_BYTE", "UNK");
         }
+        or_all |= static_cast<unsigned char>(c);
+        if (c == sep) {
+            const std::string_view field(field_start, static_cast<std::size_t>(p - field_start));
+            if (!have_tag) {
+                current_.tag = field;
+                have_tag = true;
+            } else {
+                current_.elements.push_back(field);
+            }
+            field_start = p + 1;
+        }
+    }
+    const std::string_view last_field(field_start, static_cast<std::size_t>(end - field_start));
+    if (!have_tag) {
+        current_.tag = last_field;
+    } else {
+        current_.elements.push_back(last_field);
     }
 
     // Fast path: pure ASCII segments need no UTF-8 validation or transcoding.
-    const bool has_high_byte = std::ranges::any_of(
-        raw, [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
-    if (!has_high_byte) {
+    if ((or_all & 0x80u) == 0) [[likely]] {
         return;
     }
 
@@ -528,14 +588,14 @@ void Reader::split_and_decode(std::string_view raw)
     bool decoded_cp1252 = false;
 
     auto normalize = [&](std::string_view field) -> std::pair<std::size_t, std::size_t> {
-        const std::size_t begin = utf8_scratch_.size();
+        const std::size_t start = utf8_scratch_.size();
         if (is_utf8(field)) {
             utf8_scratch_.append(field);
         } else {
             append_windows_1252(utf8_scratch_, field);
             decoded_cp1252 = true;
         }
-        return {begin, utf8_scratch_.size() - begin};
+        return {start, utf8_scratch_.size() - start};
     };
 
     const auto tag_span = normalize(current_.tag);
@@ -622,7 +682,7 @@ void Reader::handle_st()
     envelope_.st02 = st02;
 
     transaction_bytes_ = 0;
-    charge_transaction_bytes(raw_segment_.size() + 1);
+    charge_transaction_bytes(current_raw_size_ + 1);
     scope_ = Scope::transaction;
     transaction_segments_ = 1;
 }
@@ -633,7 +693,7 @@ void Reader::handle_transaction_segment()
         current_.tag == "IEA") {
         raise("X12.ENVELOPE.TRANSACTION_NESTING", current_.tag);
     }
-    charge_transaction_bytes(raw_segment_.size() + 1);
+    charge_transaction_bytes(current_raw_size_ + 1);
     transaction_segments_++;
     if (current_.tag != "SE") {
         return;
@@ -661,7 +721,7 @@ void Reader::handle_ta1()
     envelope_.st02.clear();
 
     transaction_bytes_ = 0;
-    charge_transaction_bytes(raw_segment_.size() + 1);
+    charge_transaction_bytes(current_raw_size_ + 1);
     total_transactions_++;
     transaction_bytes_ = 0;
     pending_close_ = Scope::transaction;

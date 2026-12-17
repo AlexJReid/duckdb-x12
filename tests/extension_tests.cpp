@@ -82,6 +82,9 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    expect("SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'x12'",
+           DUCKDB_X12_EXTENSION_VERSION);
+
     const std::string s855 = fixture("order_ack_855.edi");
     expect("SELECT count(*) FROM read_x12(" + s855 + ")", "14");
     expect("SELECT string_agg(tag, ' ' ORDER BY segment_index) FROM read_x12(" + s855 +

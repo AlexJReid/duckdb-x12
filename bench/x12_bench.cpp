@@ -85,7 +85,10 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    const fs::path dir = fs::temp_directory_path() / "x12_bench";
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("x12_bench_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
     std::vector<std::string> paths;
     std::uint64_t segments = 0;

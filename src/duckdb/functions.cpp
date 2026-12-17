@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -95,11 +97,137 @@ private:
 
 // Each scan thread reads whole inputs, one at a time, with its own FileSystem handle so
 // concurrent opens do not race on duckdb_file_system's per-instance error state.
+struct ColumnWriter;
+
+// ---------------------------------------------------------------------------------------------
+// Output
+
+constexpr std::size_t kInlineStringMax = 12;
+
+void set_null(duckdb_vector vector, idx_t row)
+{
+    duckdb_vector_ensure_validity_writable(vector);
+    duckdb_validity_set_row_invalid(duckdb_vector_get_validity(vector), row);
+}
+
+void set_null_at(duckdb_vector vector, uint64_t *&validity, idx_t row)
+{
+    if (validity == nullptr) {
+        duckdb_vector_ensure_validity_writable(vector);
+        validity = duckdb_vector_get_validity(vector);
+    }
+    duckdb_validity_set_row_invalid(validity, row);
+}
+
+// The reader has already made `text` valid UTF-8, so skip DuckDB's check and inline short strings.
+void assign_utf8_string(duckdb_vector vector, duckdb_string_t *data, idx_t row,
+                        std::string_view text)
+{
+    if (text.size() <= kInlineStringMax) {
+        duckdb_string_t s{};
+        s.value.inlined.length = static_cast<uint32_t>(text.size());
+        if (!text.empty()) {
+            std::memcpy(s.value.inlined.inlined, text.data(), text.size());
+        }
+        data[row] = s;
+    } else {
+        duckdb_unsafe_vector_assign_string_element_len(vector, row, text.data(), text.size());
+    }
+}
+
+struct ListWriter {
+    duckdb_vector vector = nullptr;
+    duckdb_list_entry *entries = nullptr;
+    duckdb_vector child = nullptr;
+    duckdb_string_t *child_data = nullptr;
+    uint64_t *child_validity = nullptr;
+    idx_t size = 0;
+    idx_t capacity = 0;
+
+    void reset(duckdb_vector vec)
+    {
+        vector = vec;
+        entries = static_cast<duckdb_list_entry *>(duckdb_vector_get_data(vec));
+        size = duckdb_list_vector_get_size(vec);
+        capacity = size;
+        child = nullptr;
+        child_data = nullptr;
+        child_validity = nullptr;
+    }
+
+    void append(idx_t row, const std::vector<std::string_view> &items, bool empty_as_null)
+    {
+        const idx_t n = items.size();
+        if (n == 0) {
+            entries[row] = {size, 0};
+            return;
+        }
+        if (size + n > capacity) {
+            capacity = std::max<idx_t>(256, std::max(capacity * 2, size + n));
+            if (duckdb_list_vector_reserve(vector, capacity) == DuckDBError) {
+                throw std::runtime_error("cannot grow list vector");
+            }
+            child = duckdb_list_vector_get_child(vector);
+            child_data = static_cast<duckdb_string_t *>(duckdb_vector_get_data(child));
+            child_validity = nullptr;
+        } else if (child == nullptr) {
+            child = duckdb_list_vector_get_child(vector);
+            child_data = static_cast<duckdb_string_t *>(duckdb_vector_get_data(child));
+        }
+        for (idx_t i = 0; i < n; i++) {
+            if (empty_as_null && items[i].empty()) {
+                set_null_at(child, child_validity, size + i);
+            } else {
+                assign_utf8_string(child, child_data, size + i, items[i]);
+            }
+        }
+        entries[row] = {size, n};
+        size += n;
+    }
+
+    void finish() const
+    {
+        if (vector != nullptr) {
+            (void)duckdb_list_vector_set_size(vector, size);
+        }
+    }
+};
+
+struct ColumnWriter {
+    idx_t column = 0;
+    duckdb_vector vector = nullptr;
+    void *data = nullptr;
+    uint64_t *validity = nullptr;
+    ListWriter list;
+    std::uint64_t cached_key = std::numeric_limits<std::uint64_t>::max();
+    duckdb_string_t cached_str{};
+    bool cached_null = false;
+
+    void init(duckdb_vector vec, idx_t col)
+    {
+        column = col;
+        vector = vec;
+        validity = nullptr;
+        cached_key = std::numeric_limits<std::uint64_t>::max();
+        cached_null = false;
+        if (col < column_count && columns[col].list) {
+            data = nullptr;
+            list.reset(vec);
+        } else if (col < column_count) {
+            data = duckdb_vector_get_data(vec);
+        } else {
+            data = nullptr;
+        }
+    }
+};
+
 struct LocalState {
     api::FileSystem fs;
     const std::string *filename = nullptr;
+    std::uint64_t file_id = 0;
     std::unique_ptr<x12::ByteSource> source;
     std::unique_ptr<x12::Reader> reader;
+    std::vector<ColumnWriter> writers;
 
     bool open_next(const BindData &bind, GlobalState &global)
     {
@@ -110,140 +238,131 @@ struct LocalState {
             return false;
         }
         filename = &bind.paths[input];
+        file_id++;
         source = std::make_unique<FileSource>(fs.get(), *filename);
         reader = std::make_unique<x12::Reader>(*source, bind.options);
         return true;
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Output
-
-void set_null(duckdb_vector vector, idx_t row)
-{
-    duckdb_vector_ensure_validity_writable(vector);
-    duckdb_validity_set_row_invalid(duckdb_vector_get_validity(vector), row);
-}
-
 // Raw envelope bytes: DuckDB stores NULL for anything that is not valid UTF-8.
-void set_text(duckdb_vector vector, idx_t row, std::string_view text)
+// Caching per key within the chunk avoids re-validating and re-copying identical values.
+void write_cached_text(ColumnWriter &col, idx_t row, std::uint64_t key, std::string_view text)
 {
-    if (text.empty()) {
-        set_null(vector, row);
+    auto *strings = static_cast<duckdb_string_t *>(col.data);
+    if (col.cached_key == key) {
+        if (col.cached_null) {
+            set_null_at(col.vector, col.validity, row);
+        } else {
+            strings[row] = col.cached_str;
+        }
         return;
     }
-    duckdb_vector_assign_string_element_len(vector, row, text.data(), text.size());
+    col.cached_key = key;
+    if (text.empty()) {
+        col.cached_null = true;
+        set_null_at(col.vector, col.validity, row);
+        return;
+    }
+    duckdb_vector_assign_string_element_len(col.vector, row, text.data(), text.size());
+    col.validity = duckdb_vector_get_validity(col.vector);
+    if (col.validity != nullptr && !duckdb_validity_row_is_valid(col.validity, row)) {
+        col.cached_null = true;
+    } else {
+        col.cached_null = false;
+        col.cached_str = strings[row];
+    }
 }
 
-void set_index(duckdb_vector vector, idx_t row, std::uint64_t value)
+void write_index(ColumnWriter &col, idx_t row, std::uint64_t value)
 {
     if (value == 0) {
-        set_null(vector, row);
+        set_null_at(col.vector, col.validity, row);
         return;
     }
-    static_cast<std::uint64_t *>(duckdb_vector_get_data(vector))[row] = value;
+    static_cast<std::uint64_t *>(col.data)[row] = value;
 }
 
-void set_char(duckdb_vector vector, idx_t row, char value)
+void write_cached_char(ColumnWriter &col, idx_t row, std::uint64_t key, char value)
 {
-    set_text(vector, row, value == '\0' ? std::string_view{} : std::string_view(&value, 1));
+    write_cached_text(col, row, key,
+                      value == '\0' ? std::string_view{} : std::string_view(&value, 1));
 }
 
-// The reader has already made these valid UTF-8, so skip DuckDB's check.
-void set_list(duckdb_vector vector, idx_t row, const std::vector<std::string_view> &items,
-              bool empty_as_null = false)
-{
-    const idx_t base = duckdb_list_vector_get_size(vector);
-    if (duckdb_list_vector_reserve(vector, base + items.size()) == DuckDBError) {
-        throw std::runtime_error("cannot grow list vector");
-    }
-    duckdb_vector child = duckdb_list_vector_get_child(vector);
-    for (std::size_t i = 0; i < items.size(); i++) {
-        if (empty_as_null && items[i].empty()) {
-            set_null(child, base + i);
-        } else {
-            duckdb_unsafe_vector_assign_string_element_len(child, base + i, items[i].data(),
-                                                           items[i].size());
-        }
-    }
-    (void)duckdb_list_vector_set_size(vector, base + items.size());
-    static_cast<duckdb_list_entry *>(duckdb_vector_get_data(vector))[row] = {base, items.size()};
-}
-
-// Writes one column of one segment. `filename` is null for in-memory input.
-void write_field(duckdb_vector vector, idx_t column, idx_t row, const std::string *path,
+// Writes one column of one segment. `path` is null for in-memory input.
+void write_field(ColumnWriter &col, idx_t row, std::uint64_t file_id, const std::string *path,
                  const x12::Reader &reader, const x12::Segment &segment,
                  bool empty_as_null = false)
 {
     const x12::Envelope &env = reader.envelope();
     const x12::Delimiters &delimiters = reader.delimiters();
-    switch (column) {
+    switch (col.column) {
     case filename:
-        set_text(vector, row, path ? std::string_view(*path) : std::string_view{});
+        write_cached_text(col, row, file_id,
+                          path ? std::string_view(*path) : std::string_view{});
         break;
     case interchange_index:
-        set_index(vector, row, env.interchange_index);
+        write_index(col, row, env.interchange_index);
         break;
     case sender_id:
-        set_text(vector, row, env.isa06);
+        write_cached_text(col, row, env.interchange_index, env.isa06);
         break;
     case receiver_id:
-        set_text(vector, row, env.isa08);
+        write_cached_text(col, row, env.interchange_index, env.isa08);
         break;
     case interchange_control:
-        set_text(vector, row, env.isa13);
+        write_cached_text(col, row, env.interchange_index, env.isa13);
         break;
     case group_index:
-        set_index(vector, row, env.group_index);
+        write_index(col, row, env.group_index);
         break;
     case functional_id:
-        set_text(vector, row, env.gs01);
+        write_cached_text(col, row, env.group_index, env.gs01);
         break;
     case application_sender:
-        set_text(vector, row, env.gs02);
+        write_cached_text(col, row, env.group_index, env.gs02);
         break;
     case application_receiver:
-        set_text(vector, row, env.gs03);
+        write_cached_text(col, row, env.group_index, env.gs03);
         break;
     case group_control:
-        set_text(vector, row, env.gs06);
+        write_cached_text(col, row, env.group_index, env.gs06);
         break;
     case version:
-        set_text(vector, row, env.gs08);
+        write_cached_text(col, row, env.group_index, env.gs08);
         break;
     case transaction_index:
-        set_index(vector, row, env.transaction_index);
+        write_index(col, row, env.transaction_index);
         break;
     case transaction_type:
-        set_text(vector, row, env.st01);
+        write_cached_text(col, row, env.transaction_index, env.st01);
         break;
     case transaction_control:
-        set_text(vector, row, env.st02);
+        write_cached_text(col, row, env.transaction_index, env.st02);
         break;
     case segment_index:
-        set_index(vector, row, segment.segment_index);
+        write_index(col, row, segment.segment_index);
         break;
     case byte_offset:
-        static_cast<std::uint64_t *>(duckdb_vector_get_data(vector))[row] = segment.byte_offset;
+        static_cast<std::uint64_t *>(col.data)[row] = segment.byte_offset;
         break;
     case tag:
-        duckdb_unsafe_vector_assign_string_element_len(vector, row, segment.tag.data(),
-                                                       segment.tag.size());
+        assign_utf8_string(col.vector, static_cast<duckdb_string_t *>(col.data), row, segment.tag);
         break;
     case elements:
-        set_list(vector, row, segment.elements, empty_as_null);
+        col.list.append(row, segment.elements, empty_as_null);
         break;
     case component_separator:
-        set_char(vector, row, delimiters.component);
+        write_cached_char(col, row, env.interchange_index, delimiters.component);
         break;
     case repetition_separator:
-        set_char(vector, row, delimiters.repetition);
+        write_cached_char(col, row, env.interchange_index, delimiters.repetition);
         break;
     case warnings:
-        set_list(vector, row, segment.warnings);
+        col.list.append(row, segment.warnings, false);
         break;
     default: // A virtual column such as rowid, which we do not provide.
-        set_null(vector, row);
+        set_null_at(col.vector, col.validity, row);
         break;
     }
 }
@@ -261,25 +380,48 @@ public:
     void append(const x12::Reader &reader, const x12::Segment &segment, bool empty_as_null = false)
     {
         if (size_ == capacity_) {
+            if (initialized_) {
+                fields_[elements - 1].list.finish();
+                fields_[warnings - 1].list.finish();
+            }
             capacity_ = std::max<idx_t>(64, capacity_ * 2);
             if (duckdb_list_vector_reserve(list_, capacity_) == DuckDBError) {
                 throw std::runtime_error("cannot grow list vector");
             }
+            refresh_children();
+        } else if (!initialized_) {
+            refresh_children();
         }
-        // Reserving can move the child, so fetch it afresh.
-        duckdb_vector rows = duckdb_list_vector_get_child(list_);
         for (idx_t field = 0; field + 1 < column_count; field++) {
-            write_field(duckdb_struct_vector_get_child(rows, field), field + 1, size_, nullptr,
-                        reader, segment, empty_as_null);
+            write_field(fields_[field], size_, 0, nullptr, reader, segment, empty_as_null);
         }
         size_++;
+    }
+
+    void finish() const
+    {
+        if (initialized_) {
+            fields_[elements - 1].list.finish();
+            fields_[warnings - 1].list.finish();
+        }
         (void)duckdb_list_vector_set_size(list_, size_);
     }
 
 private:
+    void refresh_children()
+    {
+        duckdb_vector rows = duckdb_list_vector_get_child(list_);
+        for (idx_t field = 0; field + 1 < column_count; field++) {
+            fields_[field].init(duckdb_struct_vector_get_child(rows, field), field + 1);
+        }
+        initialized_ = true;
+    }
+
     duckdb_vector list_;
     idx_t size_;
     idx_t capacity_;
+    bool initialized_ = false;
+    std::array<ColumnWriter, column_count - 1> fields_{};
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -403,6 +545,10 @@ void scan(duckdb_function_info info, duckdb_data_chunk output)
     idx_t row = 0;
     api::guard(info, duckdb_function_set_error, [&] {
         const idx_t capacity = duckdb_vector_size();
+        local.writers.resize(global.projected.size());
+        for (idx_t i = 0; i < global.projected.size(); i++) {
+            local.writers[i].init(duckdb_data_chunk_get_vector(output, i), global.projected[i]);
+        }
         while (row < capacity) {
             if (!local.reader && !local.open_next(bind, global)) {
                 break;
@@ -421,11 +567,14 @@ void scan(duckdb_function_info info, duckdb_data_chunk output)
                 local.reader.reset();
                 continue;
             }
-            for (idx_t i = 0; i < global.projected.size(); i++) {
-                write_field(duckdb_data_chunk_get_vector(output, i), global.projected[i], row,
-                            local.filename, *local.reader, *segment, bind.empty_as_null);
+            for (ColumnWriter &col : local.writers) {
+                write_field(col, row, local.file_id, local.filename, *local.reader, *segment,
+                            bind.empty_as_null);
             }
             row++;
+        }
+        for (const ColumnWriter &col : local.writers) {
+            col.list.finish();
         }
     });
     duckdb_data_chunk_set_size(output, row);
@@ -486,6 +635,7 @@ void parse(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector out
             }
             entries[row] = {start, writer.size() - start};
         }
+        writer.finish();
     });
 }
 
