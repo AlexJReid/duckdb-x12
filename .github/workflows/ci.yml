@@ -20,7 +20,6 @@ concurrency:
 
 env:
   DUCKDB_VERSION: 2.0.1
-  CMAKE_CXX_COMPILER_LAUNCHER: ccache
 
 jobs:
   distribution:
@@ -37,6 +36,8 @@ jobs:
     needs: distribution
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    env:
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     strategy:
       fail-fast: false
       matrix:
