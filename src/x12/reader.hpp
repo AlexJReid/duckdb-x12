@@ -126,10 +126,11 @@ private:
         [[nodiscard]] std::string_view available() const noexcept;
         void advance(std::size_t count) noexcept;
         bool skip_while(bool (*pred)(char) noexcept);
+        bool skip_inter_segment_ws(char term, bool eol_term);
         void consume_utf8_bom();
         bool read_exact(std::string &out, std::size_t count);
-        ReadStatus read_until(std::string &out, char delimiter, std::size_t max_bytes,
-                              bool &exceeded);
+        ReadStatus read_until(std::string_view &out, std::string &scratch, char delimiter,
+                              std::size_t max_bytes, bool &exceeded);
 
     private:
         ByteSource &source_;
@@ -187,6 +188,7 @@ private:
     std::size_t group_transactions_ = 0;
     std::size_t transaction_segments_ = 0;
     std::size_t transaction_bytes_ = 0;
+    std::size_t current_raw_size_ = 0;
 };
 
 } // namespace x12
