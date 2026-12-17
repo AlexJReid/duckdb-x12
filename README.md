@@ -346,14 +346,12 @@ TO 'orders.ndjson' (FORMAT JSON);
 
 ## Build
 
-CMake, Ninja, a C++23 compiler and DuckDB 2.0 or newer. It targets C API v1.5.6, so DuckDB 1.5.x won't load it.
+CMake, Ninja, a C++23 compiler and DuckDB 2.0 or newer are needed.
 
 ```sh
 scripts/download_duckdb.sh 2.0.1
 cmake --preset release && cmake --build --preset release && ctest --preset release
 ```
-
-On macOS, the release build defaults to Apple Clang. The `asan` preset builds with ASan and UBSan and prefers Homebrew LLVM when available. If your release build is already configured with another compiler, run `cmake --fresh --preset release` to pick up the default. The extension is unsigned, so load it with `duckdb -unsigned`.
 
 ## Benchmarks
 
