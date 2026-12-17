@@ -365,16 +365,16 @@ Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthe
 | `count(*)`, 3 files in parallel | 0.109 | 1761 | 80.5 |
 | `x12_parse` over `read_blob`, one file | 0.442 | 145 | 6.6 |
 
-Apple M4 (10 cores), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
+Apple M4 (10 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
 
 | query | seconds | MB/s | M segments/s |
 |---|---:|---:|---:|
-| `count(*)`, one file | 0.63 | 410 | 18.7 |
-| tag + elements, one file | 1.04 | 247 | 11.3 |
-| wide, one file | 1.93 | 133 | 6.1 |
-| PO1 line items, one file | 1.15 | 222 | 10.1 |
-| `count(*)`, 4 files in parallel | 0.71 | 1446 | 66.0 |
-| `x12_parse` over `read_blob`, one file | 3.79 | 68 | 3.1 |
+| `count(*)`, one file | 0.074 | 864 | 39.5 |
+| tag + elements, one file | 0.128 | 499 | 22.8 |
+| wide, one file | 0.214 | 299 | 13.7 |
+| PO1 line items, one file | 0.133 | 482 | 22.1 |
+| `count(*)`, 3 files in parallel | 0.085 | 2257 | 103.3 |
+| `x12_parse` over `read_blob`, one file | 0.282 | 227 | 10.4 |
 
 ARM Neoverse N1 (Linux aarch64, 2 cores), GCC 13.3.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
 
@@ -392,11 +392,11 @@ ARM Neoverse N1 (Linux aarch64, 2 cores), GCC 13.3.0 release build, DuckDB 2.0.1
 ### Run it on your machine
 
 ```sh
-# Defaults: 256 MB per file, 4 files (matches the table above)
+# Defaults: 256 MB per file, 4 files
 scripts/bench.sh
 
-# Smaller/faster run: 64 MB per file, 2 files
-scripts/bench.sh 64 2
+# Smaller/faster run, as in the tables above: 64 MB per file, 3 files
+scripts/bench.sh 64 3
 ```
 
 `scripts/bench.sh` downloads `libduckdb` if needed, builds the `release` preset (it refuses to benchmark non-Release builds), prints your CPU, core count, and compiler, and generates synthetic 855 files on the fly to time the same queries.
