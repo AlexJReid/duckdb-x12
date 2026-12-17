@@ -1,0 +1,54 @@
+extension:
+  name: x12
+  description: Query X12 EDI files directly from DuckDB
+  version: 0.0.14
+  language: C++
+  build: cmake
+  license: MIT
+  excluded_platforms: "windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads"
+  maintainers:
+    - AlexJReid
+
+repo:
+  github: AlexJReid/duckdb-x12
+  ref: 8df3ecb860f0590552d0af796b9eb77abd036086
+
+docs:
+  hello_world: |
+    -- Stream directly from a file, glob, /dev/stdin, or remote storage
+    -- (supports s3://, az://, blob://, https://, etc. via DuckDB filesystem extensions)
+    SELECT segment_index, tag, elements FROM read_x12('samples/orders.edi') LIMIT 5;
+
+    -- Or parse an inline X12 855 purchase order acknowledgement
+    SELECT s.segment_index, s.tag, s.elements
+    FROM unnest(x12_parse(
+      'ISA*00*          *00*          *ZZ*ACME_HARDWARE  *ZZ*NORTHSTAR_RET  *260315*1425*U*00401*000004201*0*P*:~' ||
+      'GS*PR*ACME_HARDWARE*NORTHSTAR_RET*20260315*1425*14*X*004010~' ||
+      'ST*855*0001~' ||
+      'BAK*00*AC*PO-90412*20260315~' ||
+      'PO1*1*12*EA*24.50**VP*SKU-4410~' ||
+      'PID*F****CORDLESS DRILL 18V KIT~' ||
+      'ACK*IA*12*EA~' ||
+      'CTT*1~' ||
+      'SE*7*0001~' ||
+      'GE*1*14~' ||
+      'IEA*1*000004201~'
+    )) AS u(s);
+  extended_description: |
+    `x12` lets you query ASC X12 EDI files straight from DuckDB. It returns one row per segment—including envelopes—so you can query elements directly with SQL, reconstruct loops, map them to typed columns, and export results to Parquet or NDJSON.
+
+    It supports X12 transaction sets across retail and supply chain (850, 810, 855, 856), freight and logistics (204, 210, 214), healthcare (837, 835, 270/271), and corporate banking/payments (820, 823).
+
+    ### Functions
+
+    - `read_x12(path, ...)`: Streams X12 files (single path, glob, list of paths, `/dev/stdin`, or `s3://`, `az://`, `blob://`, `https://`, etc. via DuckDB filesystem extensions) with projection pushdown and one file per thread.
+    - `x12_parse(content, ...)`: Parses X12 content from a string or blob column (e.g., from `read_blob('samples/*.edi')`) and returns a `LIST<STRUCT>` of segments.
+    - `x12_pair(elements, start_idx, qualifier)`: Looks up qualifier/value pairs in segments such as `IT1`, `PO1`, and `LIN` where pair ordering varies by trading partner.
+
+    ### Row Schema & Options
+
+    Every row includes its envelope metadata (`interchange_index`, `group_index`, `transaction_index`, `sender_id`, `receiver_id`, `transaction_type`, `transaction_control`, `version`, `component_separator`) alongside `segment_index`, `byte_offset`, `tag`, `elements` (1-based indexing: `elements[1]` is element 01), and `warnings`.
+
+    - **Envelope validation**: Envelopes (4010/5010 `ISA`/`GS`/`ST`/`SE`/`GE`/`IEA` and `TA1`) are checked strictly for counts, control numbers, and nesting. Pass `tolerant = true` to surface mismatches in `warnings` instead of failing.
+    - **Empty elements**: Pass `empty_as_null = true` to map empty elements (`**`) to `NULL` instead of `''`.
+    - **Encoding & diagnostics**: Non-UTF-8 element text falls back to Windows-1252 per element and is flagged. Errors report stable codes and positions without exposing X12 data values.
