@@ -1,5 +1,5 @@
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
-EXT_NAME=x12
+EXT_NAME=x12_scanner
 EXT_CONFIG=$(PROJ_DIR)extension_config.cmake
 
 CI_TOOLS_DIR ?= $(PROJ_DIR)extension-ci-tools

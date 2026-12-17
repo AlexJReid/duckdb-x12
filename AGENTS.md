@@ -28,7 +28,7 @@ make GEN=ninja OVERRIDE_GIT_DESCRIBE=v2.0.1
 make test_release
 ```
 
-The extension artifact is `build/release/extension/x12/x12.duckdb_extension`.
+The extension artifact is `build/release/extension/x12_scanner/x12_scanner.duckdb_extension`.
 The standalone parser tests use `build/check/<preset>`. The benchmark loads the
 extension above by default. Set `DUCKDB_X12_EXTENSION` to benchmark a different
 binary.

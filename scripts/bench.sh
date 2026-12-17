@@ -11,7 +11,7 @@ run_quiet() {
     fi
     rm -f "$log"
 }
-extension=${DUCKDB_X12_EXTENSION:-"$PWD/build/release/extension/x12/x12.duckdb_extension"}
+extension=${DUCKDB_X12_EXTENSION:-"$PWD/build/release/extension/x12_scanner/x12_scanner.duckdb_extension"}
 if [ ! -f "$extension" ]; then
     if [ -n "${DUCKDB_X12_EXTENSION:-}" ]; then
         echo "extension does not exist: $extension" >&2

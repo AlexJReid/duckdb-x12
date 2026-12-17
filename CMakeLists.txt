@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 if(COMMAND build_loadable_extension)
-    project(x12 LANGUAGES C CXX)
+    project(x12_scanner LANGUAGES C CXX)
 else()
     # Apple Clang's ASan runtime deadlocks at startup on macOS 26.
     # Select Homebrew LLVM for sanitizer builds before project().
@@ -38,16 +38,16 @@ if(COMMAND build_loadable_extension)
         src/duckdb/read_x12.cpp
         src/duckdb/scalars.cpp
         ${X12_READER_SOURCES})
-    build_static_extension(x12 ${X12_EXTENSION_SOURCES})
-    build_loadable_extension(x12 "" ${X12_EXTENSION_SOURCES})
-    foreach(target IN ITEMS x12_extension x12_loadable_extension)
+    build_static_extension(x12_scanner ${X12_EXTENSION_SOURCES})
+    build_loadable_extension(x12_scanner "" ${X12_EXTENSION_SOURCES})
+    foreach(target IN ITEMS x12_scanner_extension x12_scanner_loadable_extension)
         target_compile_features(${target} PRIVATE cxx_std_20)
         set_target_properties(${target} PROPERTIES CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
         target_include_directories(${target} PRIVATE src src/include)
         target_include_directories(${target} SYSTEM PRIVATE "${DuckDB_SOURCE_DIR}/src/include")
         target_compile_options(${target} PRIVATE ${X12_WARNINGS})
     endforeach()
-    install(TARGETS x12_extension
+    install(TARGETS x12_scanner_extension
         EXPORT "${DUCKDB_EXPORT_SET}"
         LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
         ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")

@@ -1,23 +1,23 @@
 #define DUCKDB_EXTENSION_MAIN
-#include "x12_extension.hpp"
+#include "x12_scanner_extension.hpp"
 #include "functions.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
 namespace duckdb
 {
 
-void X12Extension::Load(ExtensionLoader &loader)
+void X12ScannerExtension::Load(ExtensionLoader &loader)
 {
     duckdb_x12::register_read_x12(loader);
     duckdb_x12::register_scalars(loader);
 }
 
-std::string X12Extension::Name() { return "x12"; }
+std::string X12ScannerExtension::Name() { return "x12_scanner"; }
 
-std::string X12Extension::Version() const
+std::string X12ScannerExtension::Version() const
 {
-#ifdef EXT_VERSION_X12
-    return EXT_VERSION_X12;
+#ifdef EXT_VERSION_X12_SCANNER
+    return EXT_VERSION_X12_SCANNER;
 #else
     return "";
 #endif
@@ -26,5 +26,5 @@ std::string X12Extension::Version() const
 } // namespace duckdb
 
 extern "C" {
-DUCKDB_CPP_EXTENSION_ENTRY(x12, loader) { duckdb::X12Extension().Load(loader); }
+DUCKDB_CPP_EXTENSION_ENTRY(x12_scanner, loader) { duckdb::X12ScannerExtension().Load(loader); }
 }
