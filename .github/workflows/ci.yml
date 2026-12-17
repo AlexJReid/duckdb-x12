@@ -30,8 +30,12 @@ jobs:
       ci_tools_version: v2.0-cyanoptera
       extension_name: x12
       reduced_ci_mode: disabled
-      # Keep the distribution matrix aligned with the benchmark and release targets.
-      exclude_archs: 'windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+      # Full 4-platform matrix on tags (for release) and manual dispatch (for bench/full check);
+      # regular pushes/PRs only build linux_amd64 to keep CI fast and light.
+      exclude_archs: >-
+        ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+            && 'windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+            || 'linux_arm64;osx_arm64;windows_amd64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads' }}
       runners: >-
         {"linux_amd64":"ubuntu-24.04","linux_arm64":"ubuntu-24.04-arm",
         "osx_arm64":"macos-15","windows_amd64":"windows-2025"}
