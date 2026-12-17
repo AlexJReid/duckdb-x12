@@ -354,16 +354,16 @@ On macOS, the release build defaults to Apple Clang. The `asan` preset builds wi
 
 ## Benchmarks
 
-Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
+Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
 
 | query | seconds | MB/s | M segments/s |
 |---|---:|---:|---:|
-| `count(*)`, one file | 0.989 | 259 | 11.8 |
-| tag + elements, one file | 1.541 | 166 | 7.6 |
-| wide, one file | 2.817 | 91 | 4.1 |
-| PO1 line items, one file | 1.677 | 153 | 7.0 |
-| `count(*)`, 4 files in parallel | 1.045 | 980 | 44.7 |
-| `x12_parse` over `read_blob`, one file | 5.646 | 45 | 2.1 |
+| `count(*)`, one file | 0.100 | 639 | 29.2 |
+| tag + elements, one file | 0.189 | 338 | 15.5 |
+| wide, one file | 0.326 | 196 | 9.0 |
+| PO1 line items, one file | 0.204 | 314 | 14.4 |
+| `count(*)`, 3 files in parallel | 0.109 | 1761 | 80.5 |
+| `x12_parse` over `read_blob`, one file | 0.442 | 145 | 6.6 |
 
 Apple M4 (10 cores), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 256 MB per file, best of three.
 
@@ -375,6 +375,17 @@ Apple M4 (10 cores), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 85
 | PO1 line items, one file | 1.15 | 222 | 10.1 |
 | `count(*)`, 4 files in parallel | 0.71 | 1446 | 66.0 |
 | `x12_parse` over `read_blob`, one file | 3.79 | 68 | 3.1 |
+
+ARM Neoverse N1 (Linux aarch64, 2 cores), GCC 13.3.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
+
+| query | seconds | MB/s | M segments/s |
+|---|---:|---:|---:|
+| `count(*)`, one file | 0.240 | 266 | 12.2 |
+| tag + elements, one file | 0.452 | 142 | 6.5 |
+| wide, one file | 0.721 | 89 | 4.1 |
+| PO1 line items, one file | 0.486 | 132 | 6.0 |
+| `count(*)`, 3 files in parallel | 0.477 | 403 | 18.4 |
+| `x12_parse` over `read_blob`, one file | 1.351 | 47 | 2.2 |
 
 `x12_parse` is slower because building nested structs through the C API is chatty. Treat all of it as directional, not a promise.
 
