@@ -552,7 +552,7 @@ void Reader::split_and_decode(std::string_view raw)
     const char *const end = begin + raw.size();
     const char *field_start = begin;
     bool have_tag = false;
-    unsigned char or_all = 0;
+    unsigned int or_all = 0;
 
     for (const char *p = begin; p < end; ++p) {
         const char c = *p;
