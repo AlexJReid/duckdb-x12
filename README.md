@@ -1,6 +1,6 @@
 # duckdb-x12
 
-**The power of SQL and DuckDB over X12 files.**
+**Use DuckDB over X12 files.**
 
 This extension lets you query X12 EDI straight from DuckDB. You get one row per segment, including envelopes. Query the elements directly with SQL or map them to typed columns and export the results to Parquet.
 
@@ -104,9 +104,10 @@ A few conventions make SQL on top of flat segments much cleaner:
 
 ### Staging view
 
-The following sections demonstrate building up a SQL context with useful views. Note that there are many ways to achieve similar in SQL! X12 is index-based so you may want to use a table or array or some other mechanism to make the SQL easier to read.
-
+The following sections demonstrate building up a SQL context, layering up the `x12_*` functions to create a natural working environment.
 Start by creating this view before running any of the following examples.
+
+> The examples were created by GenAI so may be verbose. Far better SQL is possible, outside of the scope of this repo. The important thing is that the functions reliably bring X12 to DuckDB.
 
 ```sql
 -- Point downstream views at read_x12(...) or a read_blob(...) glob.
