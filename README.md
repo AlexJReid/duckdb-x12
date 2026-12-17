@@ -2,7 +2,7 @@
 
 **Use DuckDB over X12 files.**
 
-This extension lets you query X12 EDI straight from DuckDB. You get one row per segment, including envelopes. Query the elements directly with SQL or map them to typed columns and export the results to Parquet.
+This extension lets you query X12 EDI straight from DuckDB. You get one row per segment, including envelopes. Query the elements directly with SQL or map them to typed columns and export the results to Parquet. On an Apple M2, a `count(*)` across 128 synthetic 855 files read just over 2 GB in 0.64 seconds. See the [benchmarks](#benchmarks) for the full setup.
 
 [X12](https://x12.org/) is a venerable EDI incumbent, dating back to the early 1980s (like the author of this repo), that still quietly moves a lot of money (unlike the author). It covers retail and supply chain paperwork (purchase orders, invoices, acknowledgements, ship notices: 850, 810, 855, 856), freight and logistics (load tenders, freight bills, shipment status: 204, 210, 214), healthcare (claims, remittances, eligibility: 837, 835, 270/271), and corporate banking/payments (820, 823). It looks like this:
 
@@ -405,7 +405,26 @@ ctest --preset asan --timeout 60 -R '^core$'
 
 ## Benchmarks
 
-These project benchmarks use synthetic 855 files and predate the C++ API port.
+These project benchmarks use synthetic 855 files.
+
+Current C++ API build on Apple M2 (8 cores, 16 GB), AppleClang 17.0.0.17000013 release build, DuckDB 2.0.1. Three 64 MB files with 2,927,454 segments each.
+
+| query | seconds | MB/s | M segments/s |
+|---|---:|---:|---:|
+| `count(*)`, one file | 0.104 | 617 | 28.2 |
+| tag + elements, one file | 0.188 | 341 | 15.6 |
+| wide, one file | 0.310 | 206 | 9.4 |
+| PO1 line items, one file | 0.199 | 321 | 14.7 |
+| `count(*)`, 3 files in parallel | 0.109 | 1762 | 80.6 |
+| `x12_parse` over `read_blob`, one file | 0.407 | 157 | 7.2 |
+
+With the same setup, `scripts/bench.sh 16 128` scanned 128 synthetic 855 files
+of 16 MB each (2.05 GB and 94.0 million segments total). The `count(*)` query
+took 0.639 seconds at 3,204 MB/s (147.1 million segments/s), about 5.2× the
+throughput of the single-file `count(*)` in that run (622 MB/s). Times are the
+fastest of three query runs and exclude fixture generation.
+
+### Results before the C++ API port
 
 Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
 
@@ -446,8 +465,11 @@ ARM Neoverse N1 (Linux aarch64, 2 cores), GCC 13.3.0 release build, DuckDB 2.0.1
 # Defaults: 256 MB per file, 4 files
 scripts/bench.sh
 
-# Smaller/faster run, as in the tables above: 64 MB per file, 3 files
+# Smaller run: 64 MB per file, 3 files
 scripts/bench.sh 64 3
+
+# Many-file run: 16 MB per file, 128 files
+scripts/bench.sh 16 128
 ```
 
 Build the release extension first as shown above. The benchmark script
