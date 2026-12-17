@@ -67,7 +67,8 @@ def main() -> None:
         )
 
         for platform in args.platforms:
-            artifact = Path("artifacts") / f"x12-{platform}" / "x12.duckdb_extension"
+            artifact_dir = f"x12-v{args.duckdb_version}-extension-{platform}"
+            artifact = Path("artifacts") / artifact_dir / "x12.duckdb_extension"
             signed = sign(artifact.read_bytes(), key, public_key)
             (release / f"x12-{platform}.duckdb_extension").write_bytes(signed)
             destination = repository / f"v{args.duckdb_version}" / platform

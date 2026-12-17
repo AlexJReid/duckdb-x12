@@ -4,29 +4,41 @@ DuckDB extension for X12 EDI
 
 ## Layout
 
-- `src/x12/`: the reader. Pull-based, one segment per `Reader::next()`, over any `ByteSource`. Independent of Duck
-- `src/duckdb/`: glue. `api.hpp` holds RAII handles for every `duckdb_*` object that needs destroying; `functions.cpp` registers `read_x12` (table function, streams files through DuckDB's file system, one file per thread, projection pushdown) and `x12_parse` (scalar, returns `LIST<STRUCT>`).
-- `tests/core_tests.cpp`: reader tests (envelope validation, strict/tolerant modes, chunk boundaries, Windows-1252 fallback, limits).
-- `tests/extension_tests.cpp`: loads the built extension into libduckdb and checks it through SQL.
+- `src/x12/` contains the reader. It pulls one segment per `Reader::next()` from any `ByteSource` and is independent of DuckDB.
+- `src/duckdb/` contains the C++ extension entry point and SQL bindings. `read_x12` streams through DuckDB's filesystem with one file per thread and projection pushdown. `x12_parse` returns `LIST<STRUCT>`, and `x12_pair` looks up qualifier/value pairs.
+- `test/core_tests.cpp`: reader tests (envelope validation, strict/tolerant modes, chunk boundaries, Windows-1252 fallback, limits).
+- `test/sql/` contains the SQLLogicTests that run through DuckDB's extension test runner.
 - `bench/`, `scripts/bench.sh`: synthetic benchmark.
 
 ## Invariants
 
 - Errors and warnings carry a stable code and position (`X12.ENVELOPE.SE_COUNT at segment 12 (SE01), byte 345`). **Never put X12 data values in a message.** The filename is fine.
-- No exception may unwind into DuckDB: every callback runs inside `api::guard`.
-- Element text handed to DuckDB is valid UTF-8 (the reader falls back to Windows-1252 per element), which is why it uses `duckdb_unsafe_vector_assign_string_element_len`. Envelope fields are raw and go through the validating assign.
+- The C++ callbacks report failures through DuckDB's exception mechanism. Preserve stable parser diagnostics when reporting failures.
+- Element text handed to DuckDB is valid UTF-8 because the reader falls back to Windows-1252 per element. Validate raw envelope fields when writing them to DuckDB.
 - Envelope validation covers 4010/5010 ISA/GS/ST/SE/GE/IEA and TA1 rules. Change behaviour only on purpose, with a test.
 - Fixtures are byte-exact (`.gitattributes` marks them `-text`).
-- The `.duckdb_extension` is the module plus a 512-byte metadata footer from `scripts/append_metadata.py`; the API version in it must match `DUCKDB_EXTENSION_API_VERSION_*` in `CMakeLists.txt`.
+- DuckDB's `build_loadable_extension` adds the metadata footer. Build and load the extension with matching DuckDB versions.
 
 ## Build and test
 
 ```sh
-scripts/download_duckdb.sh 2.0.1   # libduckdb into third_party/libduckdb for tests and bench
+git clone --branch v2.0.1 --depth 1 https://github.com/duckdb/duckdb.git
+git clone --branch v2.0-cyanoptera --depth 1 https://github.com/duckdb/extension-ci-tools.git
+make GEN=ninja OVERRIDE_GIT_DESCRIBE=v2.0.1
+make test_release
+```
+
+The extension artifact is `build/release/extension/x12/x12.duckdb_extension`.
+The standalone parser tests use `build/check/<preset>`. The benchmark loads the
+extension above by default. Set `DUCKDB_X12_EXTENSION` to benchmark a different
+binary.
+
+```sh
 cmake --preset release && cmake --build --preset release && ctest --preset release
-cmake --preset asan && cmake --build --preset asan && ctest --preset asan
+cmake --preset asan && cmake --build --preset asan
+ctest --preset asan --timeout 60 -R '^core$'
 ```
 
 On macOS, the `release` preset uses the default system compiler (Apple Clang). The `asan` preset prefers Homebrew LLVM (`/opt/homebrew/opt/llvm`) when no compiler is given because Apple Clang's ASan runtime deadlocks at startup on macOS 26. Put a timeout on any sanitizer run. Benchmarks must use the `release` preset. `scripts/bench.sh` refuses anything else.
 
-Warnings are errors (`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow`, `/W4 /WX` on MSVC). CI (`.github/workflows/ci.yml`) builds Linux x64/arm64, macOS arm64, Windows x64 and a Linux ASan job.
+Warnings are errors (`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow`, `/W4 /WX` on MSVC). CI (`.github/workflows/ci.yml`) builds through DuckDB’s distribution workflow and runs SQLLogicTests and Linux parser sanitizers.

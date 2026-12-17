@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace x12 {
@@ -169,6 +170,7 @@ private:
 
     std::string raw_segment_;
     std::string utf8_scratch_;
+    std::vector<std::pair<std::size_t, std::size_t>> utf8_spans_;
     Segment current_;
     Delimiters delimiters_;
     Envelope envelope_;

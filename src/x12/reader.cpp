@@ -599,16 +599,16 @@ void Reader::split_and_decode(std::string_view raw)
     };
 
     const auto tag_span = normalize(current_.tag);
-    std::vector<std::pair<std::size_t, std::size_t>> spans;
-    spans.reserve(current_.elements.size());
+    utf8_spans_.clear();
+    utf8_spans_.reserve(current_.elements.size());
     for (const std::string_view field : current_.elements) {
-        spans.push_back(normalize(field));
+        utf8_spans_.push_back(normalize(field));
     }
 
     const std::string_view backing(utf8_scratch_);
     current_.tag = backing.substr(tag_span.first, tag_span.second);
-    for (std::size_t i = 0; i < spans.size(); i++) {
-        current_.elements[i] = backing.substr(spans[i].first, spans[i].second);
+    for (std::size_t i = 0; i < utf8_spans_.size(); i++) {
+        current_.elements[i] = backing.substr(utf8_spans_[i].first, utf8_spans_[i].second);
     }
     if (decoded_cp1252) {
         add_warning("X12.TEXT.WINDOWS_1252");
@@ -720,10 +720,10 @@ void Reader::handle_ta1()
     envelope_.st01 = "TA1";
     envelope_.st02.clear();
 
-    transaction_bytes_ = 0;
-    charge_transaction_bytes(current_raw_size_ + 1);
+    if (current_raw_size_ + 1 > options_.max_transaction_bytes) {
+        raise("X12.LIMIT.TRANSACTION_TOO_LARGE", "UNK");
+    }
     total_transactions_++;
-    transaction_bytes_ = 0;
     pending_close_ = Scope::transaction;
     has_pending_close_ = true;
 }

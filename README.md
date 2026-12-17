@@ -1,6 +1,6 @@
 # duckdb-x12
 
-**The power of SQL and DuckDB over X12 files.**
+**Use DuckDB over X12 files.**
 
 This extension lets you query X12 EDI straight from DuckDB. You get one row per segment, including envelopes. Query the elements directly with SQL or map them to typed columns and export the results to Parquet.
 
@@ -41,9 +41,9 @@ More examples [below](#example-views-and-queries).
 
 ## Getting started
 
-Install the signed extension over HTTP. The repository supports
-DuckDB 2.0.1 on Linux x64 and arm64, macOS arm64, and Windows x64. Open a persistent
-database with `duckdb edi.duckdb` to reuse the repository registration later.
+Install the signed extension from this project's HTTPS repository. It serves
+DuckDB 2.0.1 on Linux x64 and arm64, macOS arm64, and Windows x64. Run the
+examples from the root of this checkout so the relative file paths resolve.
 
 ```sql
 SET allow_extension_repositories = 'allowed';
@@ -55,8 +55,8 @@ FROM read_x12('samples/orders.edi')
 LIMIT 5;
 ```
 
-In later sessions, reopen the same database, set `allow_extension_repositories`
-as above, and run `LOAD x12 FROM x12_repo;`.
+In later sessions, set `allow_extension_repositories` as above and run
+`LOAD x12 FROM x12_repo;`.
 
 For an offline install, extract the [signed repository archive](https://github.com/AlexJReid/duckdb-x12/releases/latest/download/x12-extension-repository.tar.gz)
 and use the extracted directory's absolute path as the prefix.
@@ -69,14 +69,14 @@ duckdb -unsigned
 ```
 
 ```sql
-LOAD '/path/to/x12.duckdb_extension';
+LOAD './build/release/extension/x12/x12.duckdb_extension';
 
 SELECT segment_index, tag, elements
 FROM read_x12('samples/orders.edi')
 LIMIT 5;
 ```
 
-## Use it from DuckDB SQL
+## Usage
 
 ```sql
 -- A path, a list of paths, /dev/stdin, or s3:// and https:// with httpfs loaded.
@@ -95,6 +95,10 @@ Envelopes are checked strictly: counts, control numbers, nesting. `tolerant = tr
 
 ## Example views and queries
 
+These examples use the `x12_*` functions to build views over common transaction sets.
+
+> The examples were drafted with generative AI.
+
 A few conventions make SQL on top of flat segments much cleaner:
 
 - **Empty elements**: pass `empty_as_null = true` to `read_x12` (or `x12_parse(content, tolerant, true)`) so empty `**` elements come back as `NULL` instead of `''`.
@@ -104,14 +108,12 @@ A few conventions make SQL on top of flat segments much cleaner:
 
 ### Staging view
 
-The following sections demonstrate building up a SQL context with useful views. Note that there are many ways to achieve similar in SQL! X12 is index-based so you may want to use a table or array or some other mechanism to make the SQL easier to read.
-
-Start by creating this view before running any of the following examples.
+Create this view before running the invoice and party examples.
 
 ```sql
 -- Point downstream views at read_x12(...) or a read_blob(...) glob.
 CREATE OR REPLACE VIEW x12_raw AS
-SELECT * FROM read_x12('tests/fixtures/invoice_810_legacy.edi', empty_as_null = true);
+SELECT * FROM read_x12('test/fixtures/invoice_810_legacy.edi', empty_as_null = true);
 ```
 
 ### 810 Invoice
@@ -285,7 +287,7 @@ WITH po_loops AS (
             PARTITION BY filename, interchange_index, group_index, transaction_index
             ORDER BY segment_index
         ) AS line_loop
-    FROM x12_raw
+    FROM read_x12('test/fixtures/order_ack_855.edi', empty_as_null = true)
     WHERE transaction_type = '855'
       AND tag IN ('BAK', 'PO1', 'ACK')
 )
@@ -309,7 +311,7 @@ WITH hl_loops AS (
             PARTITION BY filename, interchange_index, group_index, transaction_index
             ORDER BY segment_index
         ) AS hl_loop
-    FROM x12_raw
+    FROM read_x12('samples/ship_notice_856.edi', empty_as_null = true)
     WHERE transaction_type = '856'
       AND transaction_index IS NOT NULL
 )
@@ -328,12 +330,12 @@ GROUP BY filename, interchange_index, group_index, transaction_index, hl_loop;
 
 -- Split composite elements with the file's own component_separator.
 SELECT string_split(elements[1], component_separator) AS sub_elements
-FROM x12_raw
+FROM read_x12('test/fixtures/claims_837_multi.edi')
 WHERE tag = 'SV1';
 
 -- Audit envelope/encoding warnings in tolerant mode.
 SELECT filename, sender_id, transaction_type, segment_index, tag, warnings
-FROM read_x12('samples/file.edi', tolerant = true)
+FROM read_x12('test/fixtures/warn_855_ge_control.edi', tolerant = true)
 WHERE len(warnings) > 0;
 
 -- Export an X12 file as newline-delimited JSON (.ndjson).
@@ -343,16 +345,44 @@ TO 'orders.ndjson' (FORMAT JSON);
 
 ## Build
 
-CMake, Ninja, a C++23 compiler and DuckDB 2.0 or newer. It targets C API v1.5.6, so DuckDB 1.5.x won't load it.
+The extension uses DuckDB's C++ extension toolchain. From this checkout, build
+with CMake 3.24 or later, Ninja, Make, Python 3, and a C++20 compiler.
+Use DuckDB 2.0.1 to load the build below. The two clones are local build dependencies.
 
 ```sh
-scripts/download_duckdb.sh 2.0.1
+git clone --branch v2.0.1 --depth 1 https://github.com/duckdb/duckdb.git
+git clone --branch v2.0-cyanoptera --depth 1 https://github.com/duckdb/extension-ci-tools.git
+make GEN=ninja OVERRIDE_GIT_DESCRIBE=v2.0.1
+make test_release
+```
+
+The build produces `build/release/extension/x12/x12.duckdb_extension`, which
+you can load with `duckdb -unsigned`. Set `DUCKDB_SRCDIR` and `CI_TOOLS_DIR`
+on the Make command line to use existing checkouts. DuckDB's test runner reads
+the SQLLogicTests in `test/sql/`. If you have a `build/release` directory
+from the old standalone build, move it aside before running Make.
+
+For VS Code with clangd, run `make editor GEN=ninja` after cloning the two
+dependencies above. This configures the compile database without building DuckDB.
+
+The standalone CMake presets build the parser tests in `build/check/<preset>`.
+
+```sh
 cmake --preset release && cmake --build --preset release && ctest --preset release
 ```
 
-On macOS, the release build defaults to Apple Clang. The `asan` preset builds with ASan and UBSan and prefers Homebrew LLVM when available. If your release build is already configured with another compiler, run `cmake --fresh --preset release` to pick up the default. The extension is unsigned, so load it with `duckdb -unsigned`.
+On macOS, the standalone release preset defaults to Apple Clang. The `asan`
+preset builds the parser with ASan and UBSan and prefers Homebrew LLVM when
+available. Run sanitizer tests with a timeout:
+
+```sh
+cmake --preset asan && cmake --build --preset asan
+ctest --preset asan --timeout 60 -R '^core$'
+```
 
 ## Benchmarks
+
+These project benchmarks use synthetic 855 files and predate the C++ API port.
 
 Apple M2 (8 cores, 16 GB), AppleClang 17.0.0 release build, DuckDB 2.0.1. Synthetic 855s, 64 MB per file, 3 files.
 
@@ -387,8 +417,6 @@ ARM Neoverse N1 (Linux aarch64, 2 cores), GCC 13.3.0 release build, DuckDB 2.0.1
 | `count(*)`, 3 files in parallel | 0.477 | 403 | 18.4 |
 | `x12_parse` over `read_blob`, one file | 1.351 | 47 | 2.2 |
 
-`x12_parse` is slower because building nested structs through the C API is chatty. Treat all of it as directional, not a promise.
-
 ### Run it on your machine
 
 ```sh
@@ -399,7 +427,14 @@ scripts/bench.sh
 scripts/bench.sh 64 3
 ```
 
-`scripts/bench.sh` downloads `libduckdb` if needed, builds the `release` preset (it refuses to benchmark non-Release builds), prints your CPU, core count, and compiler, and generates synthetic 855 files on the fly to time the same queries.
+Build the release extension first as shown above. The benchmark script
+downloads DuckDB 2.0.1's shared library into `third_party/libduckdb/` if needed,
+builds the benchmark executable, and generates synthetic 855 files. Set
+`DUCKDB_X12_EXTENSION` to benchmark another compatible release binary.
+
+DuckDB's reusable GitHub Actions workflow builds the extension and runs the
+SQLLogicTests. The optional benchmark job uses that workflow's binary to run
+this project's benchmark.
 
 ## References
 
