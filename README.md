@@ -346,7 +346,7 @@ TO 'orders.ndjson' (FORMAT JSON);
 ## Build
 
 The extension uses DuckDB's C++ extension toolchain. From this checkout, build
-with CMake 3.24 or later, Ninja, Make, Python 3, and a C++23 compiler.
+with CMake 3.24 or later, Ninja, Make, Python 3, and a C++20 compiler.
 Use DuckDB 2.0.1 to load the build below. The two clones are local build dependencies.
 
 ```sh
