@@ -588,14 +588,14 @@ void Reader::split_and_decode(std::string_view raw)
     bool decoded_cp1252 = false;
 
     auto normalize = [&](std::string_view field) -> std::pair<std::size_t, std::size_t> {
-        const std::size_t begin = utf8_scratch_.size();
+        const std::size_t start = utf8_scratch_.size();
         if (is_utf8(field)) {
             utf8_scratch_.append(field);
         } else {
             append_windows_1252(utf8_scratch_, field);
             decoded_cp1252 = true;
         }
-        return {begin, utf8_scratch_.size() - begin};
+        return {start, utf8_scratch_.size() - start};
     };
 
     const auto tag_span = normalize(current_.tag);
