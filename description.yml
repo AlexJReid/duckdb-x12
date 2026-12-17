@@ -1,7 +1,7 @@
 extension:
   name: x12
   description: Query X12 EDI files directly from DuckDB
-  version: 0.0.14
+  version: 0.0.16
   language: C++
   build: cmake
   license: MIT
@@ -11,7 +11,7 @@ extension:
 
 repo:
   github: AlexJReid/duckdb-x12
-  ref: 8df3ecb860f0590552d0af796b9eb77abd036086
+  ref: 985e38e82596fa3bab145bb3d577bb4330057bc9
 
 docs:
   hello_world: |
