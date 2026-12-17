@@ -78,6 +78,7 @@ struct ColumnWriter {
     bool cached_null = false;
 
     void init(duckdb::Vector &output, duckdb::idx_t index);
+    void reset_cache() noexcept;
     void append(duckdb::idx_t row, const std::vector<std::string_view> &items, bool empty_as_null);
     void finish() const;
 

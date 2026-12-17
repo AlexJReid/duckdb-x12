@@ -199,3 +199,22 @@ SELECT x12_pair(['a', 'VN', '123', 'UP'], 2, 'UP') IS NULL,
        x12_pair(['VN', '123'], 1, NULL::VARCHAR) IS NULL;
 ----
 true	true	true	true	true	true	true
+
+query II
+SELECT (SELECT count(DISTINCT filename) FROM read_x12('test/fixtures/order_ack_*.edi')),
+       (SELECT count(DISTINCT filename)
+        FROM read_x12(['test/fixtures/order_ack_*.edi', 'test/fixtures/catalog_832.edi']));
+----
+1	2
+
+statement error
+SELECT * FROM read_x12('test/fixtures/does_not_exist_*.edi');
+----
+No files found
+
+query I
+SELECT count(*) >= 3
+FROM duckdb_functions()
+WHERE function_name IN ('read_x12', 'x12_parse', 'x12_pair') AND description IS NOT NULL;
+----
+true

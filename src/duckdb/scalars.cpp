@@ -7,6 +7,7 @@
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -37,6 +38,14 @@ class SegmentListWriter
         refresh();
     }
 
+    // Envelope indexes restart at one for each document.
+    void reset_document() noexcept
+    {
+        for (auto &field : fields) {
+            field.reset_cache();
+        }
+    }
+
     list_entry_t append_document(x12::Reader &reader, bool empty_as_null)
     {
         const idx_t start = size;
@@ -57,8 +66,7 @@ class SegmentListWriter
     }
 
   private:
-    // Resizing a struct can invalidate all its field buffers. Reinitialize for
-    // each document too, since envelope indexes restart at one.
+    // Resizing a struct can invalidate all its field buffers.
     void refresh()
     {
         auto &children = StructVector::GetEntries(rows);
@@ -95,6 +103,7 @@ void parse(DataChunk &input, ExpressionState &, Vector &output)
 
     FlatVector::SetSize(output, input.size());
     auto *entries = FlatVector::GetDataMutable<list_entry_t>(output);
+    SegmentListWriter writer(output);
     for (idx_t row = 0; row < input.size(); ++row) {
         if (!texts[row].IsValid() || (tolerant && !(*tolerant)[row].IsValid()) ||
             (empty_as_null && !(*empty_as_null)[row].IsValid())) {
@@ -109,7 +118,7 @@ void parse(DataChunk &input, ExpressionState &, Vector &output)
         const bool nulls = empty_as_null && (*empty_as_null)[row].GetValue();
         try {
             x12::Reader reader(source, options);
-            SegmentListWriter writer(output);
+            writer.reset_document();
             entries[row] = writer.append_document(reader, nulls);
         } catch (const x12::Error &error) {
             throw InvalidInputException("x12_parse: %s", error.what());
@@ -169,14 +178,28 @@ void register_scalars(ExtensionLoader &loader)
         }
     }
     functions.SetFallible();
-    loader.RegisterFunction(std::move(functions));
+    CreateScalarFunctionInfo parse_info(std::move(functions));
+    FunctionDescription parse_desc;
+    parse_desc.description = "Parse an X12 EDI document into a list of segment structs";
+    parse_desc.parameter_names = {"content", "tolerant", "empty_as_null"};
+    parse_desc.examples = {"x12_parse('ISA*00*...')", "x12_parse(raw_blob, true, true)"};
+    parse_desc.categories = {"x12"};
+    parse_info.descriptions.push_back(std::move(parse_desc));
+    loader.RegisterFunction(std::move(parse_info));
+
     ScalarFunction lookup(
         "x12_pair",
         {LogicalType::LIST(LogicalType::VARCHAR), LogicalType::BIGINT, LogicalType::VARCHAR},
         LogicalType::VARCHAR, pair);
-    // An absent qualifier yields NULL even when every argument is non-NULL.
-    lookup.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-    loader.RegisterFunction(std::move(lookup));
+    CreateScalarFunctionInfo pair_info(std::move(lookup));
+    FunctionDescription pair_desc;
+    pair_desc.description =
+        "Look up a qualifier/value pair in a segment elements list starting at a 1-based index";
+    pair_desc.parameter_names = {"elements", "start", "qualifier"};
+    pair_desc.examples = {"x12_pair(elements, 1, 'REF')"};
+    pair_desc.categories = {"x12"};
+    pair_info.descriptions.push_back(std::move(pair_desc));
+    loader.RegisterFunction(std::move(pair_info));
 }
 
 } // namespace duckdb_x12

@@ -5,6 +5,7 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +32,7 @@ struct GlobalState final : GlobalTableFunctionState {
 
     idx_t file_count;
     std::atomic<std::size_t> next_input{0};
+    std::atomic<std::size_t> completed_files{0};
 };
 
 class FileSource final : public x12::ByteSource
@@ -65,10 +67,18 @@ struct LocalState final : LocalTableFunctionState {
     std::optional<x12::Reader> reader;
 };
 
-unique_ptr<FunctionData> bind_read_x12(ClientContext &, TableFunctionBindInput &input,
+void append_glob_paths(FileSystem &fs, const std::string &pattern, std::vector<std::string> &out)
+{
+    for (auto &info : fs.GlobFiles(pattern)) {
+        out.push_back(std::move(info.path));
+    }
+}
+
+unique_ptr<FunctionData> bind_read_x12(ClientContext &context, TableFunctionBindInput &input,
                                        vector<LogicalType> &types, vector<Identifier> &names)
 {
     auto bind = make_uniq<BindData>();
+    auto &fs = FileSystem::GetFileSystem(context);
     const auto &arg = input.inputs[0];
     if (arg.IsNull()) {
         throw BinderException("read_x12: path must not be NULL");
@@ -81,10 +91,10 @@ unique_ptr<FunctionData> bind_read_x12(ClientContext &, TableFunctionBindInput &
             if (item.type().id() != LogicalTypeId::VARCHAR) {
                 throw BinderException("read_x12: paths must be VARCHAR");
             }
-            bind->paths.push_back(StringValue::Get(item));
+            append_glob_paths(fs, StringValue::Get(item), bind->paths);
         }
     } else if (arg.type().id() == LogicalTypeId::VARCHAR) {
-        bind->paths.push_back(StringValue::Get(arg));
+        append_glob_paths(fs, StringValue::Get(arg), bind->paths);
     } else {
         throw BinderException("read_x12: path must be VARCHAR or VARCHAR[]");
     }
@@ -155,6 +165,7 @@ void scan(ClientContext &context, TableFunctionInput &input, DataChunk &output)
         if (!segment) {
             local.reader.reset();
             local.source.reset();
+            global.completed_files.fetch_add(1, std::memory_order_relaxed);
             // Envelope indexes used by the writers' caches restart in each file.
             // Only return an empty chunk when this worker has exhausted all files.
             if (row > 0) {
@@ -163,6 +174,9 @@ void scan(ClientContext &context, TableFunctionInput &input, DataChunk &output)
             continue;
         }
         for (auto &writer : local.writers) {
+            if (writer.column >= column_count) {
+                continue;
+            }
             write_field(writer, row, local.path, *local.reader, *segment, bind.empty_as_null);
         }
         ++row;
@@ -171,6 +185,20 @@ void scan(ClientContext &context, TableFunctionInput &input, DataChunk &output)
         writer.finish();
     }
     output.SetChildCardinality(row);
+}
+
+double scan_progress(ClientContext &, const FunctionData *,
+                     const GlobalTableFunctionState *global_state)
+{
+    if (!global_state) {
+        return 0.0;
+    }
+    const auto &global = global_state->Cast<GlobalState>();
+    if (global.file_count == 0) {
+        return 100.0;
+    }
+    const auto completed = global.completed_files.load(std::memory_order_relaxed);
+    return 100.0 * static_cast<double>(completed) / static_cast<double>(global.file_count);
 }
 
 } // namespace
@@ -185,7 +213,18 @@ void register_read_x12(duckdb::ExtensionLoader &loader)
             .Add("max_transaction_bytes", duckdb::LogicalType::UBIGINT);
     });
     function.projection_pushdown = true;
-    loader.RegisterFunction(std::move(function));
+    function.table_scan_progress = scan_progress;
+
+    duckdb::CreateTableFunctionInfo info(std::move(function));
+    duckdb::FunctionDescription desc;
+    desc.parameter_types = {duckdb::LogicalType::ANY};
+    desc.parameter_names = {"path"};
+    desc.description =
+        "Reads one or more X12 EDI files (or glob patterns) and returns one row per segment.";
+    desc.examples = {"SELECT * FROM read_x12('test/fixtures/order_ack_855.edi')"};
+    desc.categories = {"x12"};
+    info.descriptions.push_back(std::move(desc));
+    loader.RegisterFunction(std::move(info));
 }
 
 } // namespace duckdb_x12

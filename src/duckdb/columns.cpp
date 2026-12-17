@@ -21,7 +21,7 @@ void ColumnWriter::init(Vector &output, idx_t index)
     column = index;
     vector = &output;
     data = FlatVector::GetDataMutable(output);
-    cached_key = std::numeric_limits<std::uint64_t>::max();
+    reset_cache();
     child = nullptr;
     if (column < column_count && columns[static_cast<std::size_t>(column)].list) {
         child = &ListVector::GetChildMutable(output);
@@ -31,44 +31,22 @@ void ColumnWriter::init(Vector &output, idx_t index)
     }
 }
 
+void ColumnWriter::reset_cache() noexcept
+{
+    cached_key = std::numeric_limits<std::uint64_t>::max();
+}
+
+namespace
+{
+
 // The reader already guarantees valid UTF-8 for segment tags and elements.
-static string_t store_text(Vector &output, std::string_view text)
+string_t store_text(Vector &output, std::string_view text)
 {
     if (text.size() <= string_t::INLINE_LENGTH) {
         return string_t(text.data(), static_cast<uint32_t>(text.size()));
     }
     return StringVector::AddStringOrBlob(output, text.data(), text.size());
 }
-
-void ColumnWriter::append(idx_t row, const std::vector<std::string_view> &items, bool empty_as_null)
-{
-    const idx_t end = size + items.size();
-    if (end > capacity) {
-        FlatVector::SetSize(*child, size);
-        child->Reserve(std::max(capacity * 2, end));
-        capacity = FlatVector::GetCapacity(*child);
-        child_data = FlatVector::GetDataMutable<string_t>(*child);
-    }
-    static_cast<list_entry_t *>(data)[row] = {size, items.size()};
-    for (const auto item : items) {
-        if (empty_as_null && item.empty()) {
-            FlatVector::SetNull(*child, size, true);
-        } else {
-            child_data[size] = store_text(*child, item);
-        }
-        ++size;
-    }
-}
-
-void ColumnWriter::finish() const
-{
-    if (child) {
-        FlatVector::SetSize(*child, size);
-    }
-}
-
-namespace
-{
 
 // Envelope fields retain the raw bytes. Check UTF-8 once per envelope and map invalid text to NULL.
 void write_cached_text(ColumnWriter &col, idx_t row, std::uint64_t key, std::string_view text)
@@ -103,6 +81,33 @@ void write_cached_char(ColumnWriter &col, idx_t row, std::uint64_t key, char val
 }
 
 } // namespace
+
+void ColumnWriter::append(idx_t row, const std::vector<std::string_view> &items, bool empty_as_null)
+{
+    const idx_t end = size + items.size();
+    if (end > capacity) {
+        FlatVector::SetSize(*child, size);
+        child->Reserve(std::max(capacity * 2, end));
+        capacity = FlatVector::GetCapacity(*child);
+        child_data = FlatVector::GetDataMutable<string_t>(*child);
+    }
+    static_cast<list_entry_t *>(data)[row] = {size, items.size()};
+    for (const auto item : items) {
+        if (empty_as_null && item.empty()) {
+            FlatVector::SetNull(*child, size, true);
+        } else {
+            child_data[size] = store_text(*child, item);
+        }
+        ++size;
+    }
+}
+
+void ColumnWriter::finish() const
+{
+    if (child) {
+        FlatVector::SetSize(*child, size);
+    }
+}
 
 // Writes one column of one segment. `path` is null for in-memory input.
 void write_field(ColumnWriter &col, idx_t row, const std::string *path, const x12::Reader &reader,
