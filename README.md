@@ -25,7 +25,7 @@ As you can see, it's not going to win any prizes for beauty. It is much more pal
 
 ## Use cases
 
-- **Query EDI in place.** Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner.
+- **Query EDI in place.** Read from X12 on your Data Lake (including any storage extensions you have loaded, i.e. s3://, az://). Pull SKUs and quantities from purchase orders, check which lines were backordered in an 855 acknowledgement, or inspect envelope warnings by trading partner. 
 - **Reconcile transactions.** Group segments into invoice headers, line items, and charges, then compare the calculated total with the total reported in `TDS`.
 - **Build Parquet or JSON datasets.** DuckDB is a Swiss Army knife! It can map, aggregate, clean, format, export... and that is not even scratching the surface. Map elements to named, typed columns, perhaps with views for ease of use, and export the result with `COPY`. For example, after creating the [810 invoice views](#810-invoice) below, export one row per invoice line item to Parquet, or dump an X12 file straight to `.ndjson`:
 
