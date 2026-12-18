@@ -1,8 +1,6 @@
 #include "columns.hpp"
+#include "compat.hpp"
 #include "x12/text.hpp"
-#include "duckdb/common/vector/flat_vector.hpp"
-#include "duckdb/common/vector/list_vector.hpp"
-#include "duckdb/common/vector/string_vector.hpp"
 
 #include <algorithm>
 
@@ -20,14 +18,14 @@ void ColumnWriter::init(Vector &output, idx_t index)
 {
     column = index;
     vector = &output;
-    data = FlatVector::GetDataMutable(output);
+    data = compat::flat_data_raw(output);
     reset_cache();
     child = nullptr;
     if (column < column_count && columns[static_cast<std::size_t>(column)].list) {
-        child = &ListVector::GetChildMutable(output);
-        size = child->size();
-        capacity = FlatVector::GetCapacity(*child);
-        child_data = FlatVector::GetDataMutable<string_t>(*child);
+        child = &compat::list_child(output);
+        size = ListVector::GetListSize(output);
+        capacity = ListVector::GetListCapacity(output);
+        child_data = compat::flat_data<string_t>(*child);
     }
 }
 
@@ -86,10 +84,11 @@ void ColumnWriter::append(idx_t row, const std::vector<std::string_view> &items,
 {
     const idx_t end = size + items.size();
     if (end > capacity) {
-        FlatVector::SetSize(*child, size);
-        child->Reserve(std::max(capacity * 2, end));
-        capacity = FlatVector::GetCapacity(*child);
-        child_data = FlatVector::GetDataMutable<string_t>(*child);
+        ListVector::SetListSize(*vector, size);
+        ListVector::Reserve(*vector, std::max(capacity * 2, end));
+        capacity = ListVector::GetListCapacity(*vector);
+        child = &compat::list_child(*vector);
+        child_data = compat::flat_data<string_t>(*child);
     }
     static_cast<list_entry_t *>(data)[row] = {size, items.size()};
     for (const auto item : items) {
@@ -105,7 +104,7 @@ void ColumnWriter::append(idx_t row, const std::vector<std::string_view> &items,
 void ColumnWriter::finish() const
 {
     if (child) {
-        FlatVector::SetSize(*child, size);
+        ListVector::SetListSize(*vector, size);
     }
 }
 

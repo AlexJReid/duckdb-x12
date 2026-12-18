@@ -1,4 +1,5 @@
 #include "columns.hpp"
+#include "compat.hpp"
 #include "functions.hpp"
 #include "x12/reader.hpp"
 
@@ -75,7 +76,7 @@ void append_glob_paths(FileSystem &fs, const std::string &pattern, std::vector<s
 }
 
 unique_ptr<FunctionData> bind_read_x12(ClientContext &context, TableFunctionBindInput &input,
-                                       vector<LogicalType> &types, vector<Identifier> &names)
+                                       vector<LogicalType> &types, compat::ColumnNameList &names)
 {
     auto bind = make_uniq<BindData>();
     auto &fs = FileSystem::GetFileSystem(context);
@@ -207,11 +208,17 @@ void register_read_x12(duckdb::ExtensionLoader &loader)
 {
     duckdb::TableFunction function("read_x12", {duckdb::LogicalType::ANY}, scan, bind_read_x12,
                                    init_global, init_local);
+#if DUCKDB_X12_V2
     function.GetSignature().WithTypedKwargs("options", [](duckdb::TypedKwargs &options) {
         options.Add("tolerant", duckdb::LogicalType::BOOLEAN)
             .Add("empty_as_null", duckdb::LogicalType::BOOLEAN)
             .Add("max_transaction_bytes", duckdb::LogicalType::UBIGINT);
     });
+#else
+    function.named_parameters["tolerant"] = duckdb::LogicalType::BOOLEAN;
+    function.named_parameters["empty_as_null"] = duckdb::LogicalType::BOOLEAN;
+    function.named_parameters["max_transaction_bytes"] = duckdb::LogicalType::UBIGINT;
+#endif
     function.projection_pushdown = true;
     function.table_scan_progress = scan_progress;
 
