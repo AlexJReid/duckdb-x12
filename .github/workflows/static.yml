@@ -44,6 +44,41 @@ jobs:
             test -s _site/v*/"$platform"/x12_scanner.duckdb_extension.gz
           done
 
+      - name: Generate index page
+        run: |
+          version_dir=$(basename "$(ls -d _site/v* | head -n 1)")
+          cat > _site/index.html <<EOF
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>x12_scanner DuckDB Extension Repository</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; color: #1f2328; }
+              pre { background: #f6f8fa; padding: 1rem; border-radius: 6px; overflow-x: auto; }
+              code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+            </style>
+          </head>
+          <body>
+            <h1>x12_scanner DuckDB Extension Repository</h1>
+            <p>Signed DuckDB extension repository for <a href="https://github.com/${{ github.repository }}">duckdb-x12-scanner</a> (DuckDB ${version_dir#v}).</p>
+            <h2>Install in DuckDB</h2>
+            <pre><code>SET allow_extension_repositories = 'allowed';
+          CREATE EXTENSION REPOSITORY x12_repo WITH PREFIX 'https://alexjreid.github.io/duckdb-x12-scanner';
+          INSTALL AND LOAD x12_scanner FROM x12_repo;</code></pre>
+            <h2>Repository files</h2>
+            <ul>
+              <li><a href=".well-known/duckdb-extension-repo.json">.well-known/duckdb-extension-repo.json</a></li>
+              <li><a href="${version_dir}/linux_amd64/x12_scanner.duckdb_extension.gz">${version_dir}/linux_amd64/x12_scanner.duckdb_extension.gz</a></li>
+              <li><a href="${version_dir}/linux_arm64/x12_scanner.duckdb_extension.gz">${version_dir}/linux_arm64/x12_scanner.duckdb_extension.gz</a></li>
+              <li><a href="${version_dir}/osx_arm64/x12_scanner.duckdb_extension.gz">${version_dir}/osx_arm64/x12_scanner.duckdb_extension.gz</a></li>
+              <li><a href="${version_dir}/windows_amd64/x12_scanner.duckdb_extension.gz">${version_dir}/windows_amd64/x12_scanner.duckdb_extension.gz</a></li>
+            </ul>
+          </body>
+          </html>
+          EOF
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
         with:
